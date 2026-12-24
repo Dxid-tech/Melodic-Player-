@@ -8,7 +8,6 @@ import {
   Download,
   FileText,
   Headphones,
-  Heart,
   Infinity as InfinityIcon,
   Languages,
   ListMusic,
@@ -38,7 +37,9 @@ import {
   X,
 } from 'lucide-react';
 import { CoverArt } from './CoverArt';
+import { LikeStarsIcon } from './LikeStarsIcon';
 import { getPlayerSliderStyleLabel } from './PlayerSliderStyleModal';
+import { SlidingArtistText } from './SlidingArtistText';
 import { StationStarsIcon } from './StationStarsIcon';
 import { YouTubeMusicIcon } from './YouTubeMusicIcon';
 import {
@@ -1812,6 +1813,29 @@ export const FullPlayerDrawer: React.FC<FullPlayerDrawerProps> = ({
           <div className="relative z-10 flex items-center gap-2 shrink-0">
             <button
               type="button"
+              onClick={onToggleLike}
+              className={`min-w-[44px] min-h-[44px] flex items-center justify-center rounded-full backdrop-blur-md transition-all active:scale-95 shrink-0 ring-1 ${
+                isLiked
+                  ? 'bg-black/60 text-white ring-white/25'
+                  : 'bg-black/45 hover:bg-black/75 text-zinc-200 hover:text-white ring-white/15'
+              }`}
+              aria-label={translate(lang, 'favorites')}
+              aria-pressed={isLiked}
+              title={translate(lang, 'favorites')}
+            >
+              <LikeStarsIcon
+                className="w-[22px] h-[22px]"
+                filled={isLiked}
+                style={
+                  isLiked
+                    ? { color: accentColor, filter: `drop-shadow(0 0 8px ${accentColor}88)` }
+                    : undefined
+                }
+              />
+            </button>
+
+            <button
+              type="button"
               onClick={() => {
                 if (ytIdForTrack) {
                   handleSelectMediaMode('video', true);
@@ -2262,11 +2286,11 @@ export const FullPlayerDrawer: React.FC<FullPlayerDrawerProps> = ({
             <button
               type="button"
               onClick={onGoArtist}
-              className={`text-zinc-200/90 hover:text-white hover:underline truncate mt-0.5 block max-w-full text-left ${
+              className={`text-zinc-200/90 hover:text-white hover:underline mt-0.5 block w-full max-w-full overflow-hidden text-left ${
                 mediaMode === 'video' ? 'text-xs sm:text-[13.5px]' : 'text-[13.5px] sm:text-sm'
               }`}
             >
-              {track.artist}
+              <SlidingArtistText text={track.artist} />
             </button>
             <div className="flex items-center justify-between gap-2 mt-1">
               <p className="text-[11px] font-mono-tabular text-zinc-400 truncate">
@@ -2576,22 +2600,8 @@ export const FullPlayerDrawer: React.FC<FullPlayerDrawerProps> = ({
 
             <button
               type="button"
-              onClick={onToggleLike}
-              className="ml-auto mr-1 min-w-[42px] min-h-[42px] flex items-center justify-center rounded-full text-zinc-300 hover:text-white hover:bg-white/10 transition-colors"
-              aria-label={translate(lang, 'favorites')}
-              aria-pressed={isLiked}
-              title={translate(lang, 'favorites')}
-            >
-              <Heart
-                className={`w-5 h-5 ${isLiked ? 'fill-current' : ''}`}
-                style={isLiked ? { color: accentColor } : undefined}
-              />
-            </button>
-
-            <button
-              type="button"
               onClick={onShare}
-              className="mr-1.5 min-w-[42px] min-h-[42px] flex items-center justify-center rounded-full text-zinc-300 hover:text-white hover:bg-white/10 transition-colors"
+              className="ml-auto mr-1.5 min-w-[42px] min-h-[42px] flex items-center justify-center rounded-full text-zinc-300 hover:text-white hover:bg-white/10 transition-colors"
               aria-label={translate(lang, 'share')}
               title={translate(lang, 'share')}
             >
@@ -2642,7 +2652,7 @@ export const FullPlayerDrawer: React.FC<FullPlayerDrawerProps> = ({
               <CoverArt track={track} alt={track.title} className="w-16 h-16 shrink-0" rounded="rounded-2xl" />
               <div className="min-w-0 flex-1">
                 <h3 className="font-display text-base font-bold text-white truncate">{track.title}</h3>
-                <p className="text-sm text-zinc-300 truncate">{track.artist}</p>
+                <SlidingArtistText text={track.artist} className="text-sm text-zinc-300" />
                 <p className="text-xs text-zinc-400 mt-1 truncate">
                   {[
                     track.album || (es ? 'Sencillo' : 'Single'),
@@ -2768,9 +2778,10 @@ export const FullPlayerDrawer: React.FC<FullPlayerDrawerProps> = ({
                 onClick={onToggleLike}
                 className="min-h-[56px] p-2.5 rounded-2xl bg-white/[0.06] hover:bg-white/[0.12] flex flex-col items-center justify-center gap-1.5 text-center transition-colors"
               >
-                <Heart
+                <LikeStarsIcon
                   className="w-5 h-5"
-                  style={isLiked ? { color: accentColor, fill: accentColor } : undefined}
+                  filled={isLiked}
+                  style={isLiked ? { color: accentColor } : undefined}
                 />
                 <span className="text-[11px] font-medium text-zinc-200 truncate w-full">
                   {translate(lang, 'favorites')}
@@ -3100,10 +3111,30 @@ export const FullPlayerDrawer: React.FC<FullPlayerDrawerProps> = ({
                     <p className="font-display text-[12.5px] sm:text-sm font-semibold text-white truncate drop-shadow leading-tight">
                       {track.title}
                     </p>
-                    <p className="text-[11px] text-zinc-200/85 truncate drop-shadow leading-tight mt-0.5">
-                      {track.artist}
-                    </p>
+                    <SlidingArtistText
+                      text={track.artist}
+                      className="text-[11px] text-zinc-200/85 drop-shadow leading-tight mt-0.5"
+                    />
                   </div>
+
+                  {/* Top Like Button in Stars Mode */}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onToggleLike();
+                      scheduleVideoAutoHide();
+                    }}
+                    className="w-8 h-8 rounded-full flex items-center justify-center shrink-0 text-white/90 hover:bg-white/15 transition-colors"
+                    aria-label={translate(lang, 'favorites')}
+                    aria-pressed={isLiked}
+                    title={translate(lang, 'favorites')}
+                  >
+                    <LikeStarsIcon
+                      className="w-[18px] h-[18px]"
+                      filled={isLiked}
+                      style={isLiked ? { color: accentColor } : undefined}
+                    />
+                  </button>
 
                   {/* Quality Badge & Picker (Video + Audio) */}
                   <div className="relative shrink-0">

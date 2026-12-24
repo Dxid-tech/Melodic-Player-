@@ -1,4 +1,5 @@
-import type { RemoteCollection, Track } from '../types';
+import type { RemoteCollection, Track, YouTubeChannelSummary } from '../types';
+import { getGoogleYouTubeToken } from './googleAuth';
 
 const COOKIE_KEY = 'melodic_ytm_cookie';
 export const YTM_STATUS_KEY = 'melodic_ytm_status';
@@ -14,7 +15,9 @@ export interface YtmSessionStatus {
   accountName: string | null;
   accountEmail: string | null;
   accountHandle: string | null;
+  channelId: string | null;
   avatarUrl: string | null;
+  myChannel?: YouTubeChannelSummary | null;
   hasVisitorData: boolean;
   hasDataSyncId: boolean;
   updatedAt: number | null;
@@ -26,7 +29,9 @@ export const EMPTY_YTM_STATUS: YtmSessionStatus = {
   accountName: null,
   accountEmail: null,
   accountHandle: null,
+  channelId: null,
   avatarUrl: null,
+  myChannel: null,
   hasVisitorData: false,
   hasDataSyncId: false,
   updatedAt: null,
@@ -36,6 +41,7 @@ export interface YtmLibrarySnapshot {
   playlists: RemoteCollection[];
   artists: RemoteCollection[];
   songs: Track[];
+  myChannel?: YouTubeChannelSummary | null;
   errors: string[];
 }
 
@@ -117,21 +123,16 @@ export async function fetchYtmSessionStatus(): Promise<YtmSessionStatus> {
     const res = await fetch('/api/ytm/status', {
       method: 'GET',
       credentials: 'include',
+      headers: { 'X-Requested-With': 'Melodic' },
     });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    return (await res.json()) as YtmSessionStatus;
-  } catch {
+    const data = (await res.json()) as Partial<YtmSessionStatus>;
     return {
-      connected: false,
-      authMode: null,
-      accountName: null,
-      accountEmail: null,
-      accountHandle: null,
-      avatarUrl: null,
-      hasVisitorData: false,
-      hasDataSyncId: false,
-      updatedAt: null,
+      ...EMPTY_YTM_STATUS,
+      ...data,
     };
+  } catch {
+    return { ...EMPTY_YTM_STATUS };
   }
 }
 
@@ -155,7 +156,7 @@ export async function connectYtmInnerTune(params: {
     }
     // Clear any legacy localStorage cookie once stored safely in the HttpOnly server session
     saveYtmCookie('');
-    return { ok: true, status: data };
+    return { ok: true, status: { ...EMPTY_YTM_STATUS, ...data } };
   } catch (err) {
     return { ok: false, error: err instanceof Error ? err.message : 'Connection failed' };
   }
@@ -185,7 +186,7 @@ export async function connectYtmGoogleSession(params: {
     if (!res.ok || !data.connected) {
       return { ok: false, error: data.error || `HTTP ${res.status}` };
     }
-    return { ok: true, status: data };
+    return { ok: true, status: { ...EMPTY_YTM_STATUS, ...data } };
   } catch (err) {
     return { ok: false, error: err instanceof Error ? err.message : 'Connection failed' };
   }
@@ -208,16 +209,24 @@ export async function disconnectYtmSession(): Promise<boolean> {
 export async function syncYtmLibraryFromSession(
   type: 'all' | 'playlists' | 'artists' | 'songs' = 'all'
 ): Promise<YtmLibrarySnapshot> {
+  const ytToken = getGoogleYouTubeToken();
+  const headers: Record<string, string> = { ...DEFAULT_HEADERS };
+  if (ytToken) {
+    headers.Authorization = `Bearer ${ytToken}`;
+  }
   const timeoutMs = type === 'songs' || type === 'all' ? 240_000 : 45_000;
   const res = await Promise.race([
     fetch('/api/ytm/sync', {
       method: 'POST',
       credentials: 'include',
-      headers: DEFAULT_HEADERS,
+      headers,
       body: JSON.stringify({ type }),
     }),
     new Promise<never>((_, reject) => window.setTimeout(() => reject(new Error('timeout')), timeoutMs)),
   ]);
+  if (res.status === 401 && ytToken && type === 'all') {
+    return syncYtmWithGoogleToken(ytToken);
+  }
   const data = (await res.json().catch(() => ({}))) as Partial<YtmLibrarySnapshot> & {
     items?: RemoteCollection[];
     tracks?: Track[];
@@ -232,6 +241,7 @@ export async function syncYtmLibraryFromSession(
     playlists: Array.isArray(data.playlists) ? data.playlists : type === 'playlists' ? data.items || [] : [],
     artists: Array.isArray(data.artists) ? data.artists : type === 'artists' ? data.items || [] : [],
     songs: Array.isArray(data.songs) ? data.songs : type === 'songs' ? data.tracks || [] : [],
+    myChannel: data.myChannel || null,
     errors: Array.isArray(data.errors) ? data.errors : [],
   };
 }
@@ -251,6 +261,7 @@ export async function syncYtmWithGoogleToken(accessToken: string): Promise<YtmLi
     playlists: Array.isArray(data.playlists) ? data.playlists : [],
     artists: Array.isArray(data.artists) ? data.artists : [],
     songs: Array.isArray(data.songs) ? data.songs : [],
+    myChannel: data.myChannel || null,
     errors: Array.isArray(data.errors) ? data.errors : [],
   };
 }

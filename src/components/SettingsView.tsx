@@ -158,6 +158,7 @@ import {
   isAndroidApkRuntime,
   onNativeAppResume,
   openAndroidAutostartSettings,
+  openAndroidDefaultLinksSettings,
   openExternalUrl,
   requestAndroidIgnoreBatteryOptimizations,
   setAndroidApiOrigin,
@@ -3849,6 +3850,44 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   {es ? 'Restaurar' : 'Reset'}
                 </button>
               </div>
+            </div>
+
+            <div className="rounded-2xl bg-zinc-900/70 border border-white/10 p-4 space-y-3">
+              <div>
+                <p className="text-sm font-semibold text-white">
+                  {es ? 'Abrir enlaces de YouTube / YTM en Melodic' : 'Open YouTube / YTM links in Melodic'}
+                </p>
+                <p className="text-xs text-zinc-400 mt-0.5 leading-relaxed">
+                  {es
+                    ? 'Configura Android para abrir music.youtube.com, youtube.com y youtu.be directamente dentro de Melodic al tocar cualquier enlace.'
+                    : 'Configure Android to open music.youtube.com, youtube.com, and youtu.be links directly inside Melodic.'}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  if (!apkRuntime) {
+                    onToast(
+                      es
+                        ? 'Disponible en la APK de Android en Ajustes → Abrir de forma predeterminada.'
+                        : 'Available inside the Android APK via Settings → Open by default.'
+                    );
+                    return;
+                  }
+                  void openAndroidDefaultLinksSettings().then((ok) => {
+                    if (!ok) {
+                      onToast(es ? 'No se pudo abrir Ajustes de enlaces.' : 'Could not open link settings.');
+                    }
+                  });
+                }}
+                className="w-full h-11 rounded-xl font-semibold text-xs text-zinc-950 flex items-center justify-center gap-2 transition hover:brightness-105"
+                style={{ backgroundColor: accentColor }}
+              >
+                <ExternalLink className="w-4 h-4" />
+                <span>
+                  {es ? 'Configurar enlaces predeterminados en Android' : 'Configure default links in Android'}
+                </span>
+              </button>
             </div>
 
             <div className="divide-y divide-white/5 rounded-2xl bg-zinc-900/70 border border-white/10 overflow-hidden text-xs text-zinc-300">

@@ -2,7 +2,7 @@ import JSZip from 'jszip';
 
 const AUDIO_EXT_RX =
   /\.(mp3|m4a|aac|flac|ogg|oga|opus|wav|weba|wma|alac|aiff|aif|dsf|dff|mka|mp2|m4b|mp4|3gp|amr|ape|wv)$/i;
-const IMAGE_EXT_RX = /\.(jpe?g|png|webp|gif|bmp)$/i;
+const IMAGE_EXT_RX = /\.(jpe?g|jfif|png|webp|gif|bmp|avif|svg|ico|tiff?)$/i;
 const PLAYLIST_EXT_RX = /\.(json|txt|m3u8?|csv)$/i;
 
 const MAX_ZIP_ENTRIES = 20_000;
@@ -35,10 +35,16 @@ const MIME_BY_EXT: Record<string, string> = {
   wv: 'audio/x-wavpack',
   jpg: 'image/jpeg',
   jpeg: 'image/jpeg',
+  jfif: 'image/jpeg',
   png: 'image/png',
   webp: 'image/webp',
   gif: 'image/gif',
   bmp: 'image/bmp',
+  avif: 'image/avif',
+  svg: 'image/svg+xml',
+  ico: 'image/x-icon',
+  tif: 'image/tiff',
+  tiff: 'image/tiff',
   json: 'application/json',
   txt: 'text/plain',
   csv: 'text/csv',

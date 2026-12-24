@@ -23,7 +23,6 @@ import {
   FolderOpen,
   FolderSync,
   HardDrive,
-  Heart,
   LayoutGrid,
   Library,
   ListEnd,
@@ -53,11 +52,12 @@ import {
   X,
 } from 'lucide-react';
 import { CoverArt } from './CoverArt';
+import { LikeStarsIcon } from './LikeStarsIcon';
 import { FolderTree } from './FolderTree';
 import type { DuplicateScanResult } from '../lib/dedupeTracks';
 import type { CollectionDetailTarget } from './CollectionDetailView';
 import { PlaylistSongAdderModal } from './PlaylistSongAdderModal';
-import { formatTime } from '../lib/importers';
+import { formatTime, isGenericFallbackCover } from '../lib/importers';
 import { triggerBrowserDownload } from '../lib/folderStorage';
 import { isAndroidApkRuntime } from '../lib/androidBridge';
 import { createTapAndLongPressHandlers } from '../lib/touchGuard';
@@ -822,7 +822,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
       {
         id: 'favorites',
         label: es ? 'Favoritos' : 'Favorites',
-        icon: <Heart className="w-[26px] h-[26px] shrink-0 mix-neon-icon" strokeWidth={2} />,
+        icon: <LikeStarsIcon className="w-[26px] h-[26px] shrink-0 mix-neon-icon" strokeWidth={2} />,
         onClick: () => onSubtabChange('favorites'),
       },
       {
@@ -1707,7 +1707,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
           </div>
         ) : (
           <div className="rounded-2xl bg-zinc-900/60 border border-white/5 py-12 text-center">
-            <Heart className="w-9 h-9 text-zinc-600 mx-auto mb-2" />
+            <LikeStarsIcon className="w-9 h-9 text-zinc-600 mx-auto mb-2" />
             <p className="text-sm text-zinc-400">{translate(lang, 'noFavorites')}</p>
           </div>
         ))}
@@ -2223,7 +2223,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                     }}
                   >
                     <div className="w-full aspect-square rounded-full overflow-hidden bg-gradient-to-br from-rose-950/85 via-zinc-900 to-zinc-950 flex items-center justify-center shadow-md ring-1 ring-white/[0.06]">
-                      <Heart className="w-10 h-10 text-rose-400" />
+                      <LikeStarsIcon className="w-10 h-10 text-amber-300" filled />
                     </div>
                     {collectionSelectMode ? (
                       <span
@@ -2369,13 +2369,14 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                           : onOpenCollection({ kind: 'playlist', playlistId: pl.id }),
                       () => {
                         setConfirmMenuDeleteFolder(false);
+                        const bestCoverTrack = pl.tracks.find((t) => t?.cover && !isGenericFallbackCover(t.cover)) || pl.tracks[0];
                         setCollectionMenu({
                           title: getCardLabel(`pl_${pl.id}`, pl.name),
                           originalTitle: pl.name,
                           cardKey: `pl_${pl.id}`,
                           subtitle: `${pl.tracks.length} ${translate(lang, 'tracks')}`,
                           tracks: pl.tracks,
-                          cover: pl.tracks[0]?.cover,
+                          cover: bestCoverTrack?.cover,
                           target: { kind: 'playlist', playlistId: pl.id },
                         });
                       }
@@ -2393,7 +2394,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                     <div className="w-full aspect-square rounded-full overflow-hidden bg-zinc-900 shadow-md ring-1 ring-white/[0.06] flex items-center justify-center">
                       {pl.tracks[0] ? (
                         <CoverArt
-                          track={pl.tracks[0]}
+                          track={pl.tracks.find((t) => t?.cover && !isGenericFallbackCover(t.cover)) || pl.tracks[0]}
                           alt={pl.name}
                           className="w-full h-full group-hover:scale-105 transition-transform duration-300"
                           rounded="rounded-full"
@@ -2418,13 +2419,14 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                         type="button"
                         onClick={(e) => {
                           e.stopPropagation();
+                          const bestCoverTrack = pl.tracks.find((t) => t?.cover && !isGenericFallbackCover(t.cover)) || pl.tracks[0];
                           setCollectionMenu({
                             title: getCardLabel(`pl_${pl.id}`, pl.name),
                             originalTitle: pl.name,
                             cardKey: `pl_${pl.id}`,
                             subtitle: `${pl.tracks.length} ${translate(lang, 'tracks')}`,
                             tracks: pl.tracks,
-                            cover: pl.tracks[0]?.cover,
+                            cover: bestCoverTrack?.cover,
                             target: { kind: 'playlist', playlistId: pl.id },
                           });
                         }}
@@ -2452,6 +2454,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
               .map(([name, list]) => {
                 const displayName = getCardLabel(`fld_${name}`, name);
                 const videoCount = list.filter(isVideoTrack).length;
+                const coverTrack = list.find((t) => t?.cover && !isGenericFallbackCover(t.cover)) || list[0];
                 return (
                   <div
                     key={`fld_${name}`}
@@ -2467,7 +2470,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                           cardKey: `fld_${name}`,
                           subtitle: `${list.length} ${translate(lang, 'tracks')}`,
                           tracks: list,
-                          cover: list[0]?.cover,
+                          cover: coverTrack?.cover,
                           target: { kind: 'folder', title: displayName, tracks: list },
                           removeTracksOnConfirm: true,
                         });
@@ -2476,7 +2479,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                     className="group relative aspect-square snap-start rounded-2xl overflow-hidden bg-zinc-900 border border-white/[0.08] hover:border-white/20 transition-all cursor-pointer select-none shadow-lg touch-pan-y"
                     style={cardFlowMode === 'horizontal' ? { touchAction: 'pan-x pan-y' } : undefined}
                   >
-                    <CoverArt track={list[0]} alt={displayName} className="w-full h-full" rounded="rounded-none" />
+                    <CoverArt track={coverTrack} alt={displayName} className="w-full h-full" rounded="rounded-none" />
                     <div className="absolute inset-0 bg-gradient-to-t from-black/92 via-black/35 to-transparent pointer-events-none" />
                     <span className="absolute top-2 left-2 px-2 py-0.5 rounded-md bg-black/70 text-[10px] font-semibold text-zinc-200 pointer-events-none inline-flex items-center gap-1">
                       <Folder className="w-3 h-3" />
@@ -2499,7 +2502,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                           cardKey: `fld_${name}`,
                           subtitle: `${list.length} ${translate(lang, 'tracks')}`,
                           tracks: list,
-                          cover: list[0]?.cover,
+                          cover: coverTrack?.cover,
                           target: { kind: 'folder', title: displayName, tracks: list },
                         });
                       }}
@@ -2521,7 +2524,9 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
               })}
 
           {subtab === 'genres' &&
-            sortedGenres.map(([name, list]) => (
+            sortedGenres.map(([name, list]) => {
+              const coverTrack = list.find((t) => t?.cover && !isGenericFallbackCover(t.cover)) || list[0];
+              return (
               <div
                 key={`gen_${name}`}
                 role="button"
@@ -2534,7 +2539,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                       title: name,
                       subtitle: `${list.length} ${translate(lang, 'tracks')}`,
                       tracks: list,
-                      cover: list[0]?.cover,
+                      cover: coverTrack?.cover,
                       target: { kind: 'genre', title: name, tracks: list },
                     });
                   }
@@ -2542,7 +2547,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                 className="group relative aspect-square snap-start rounded-2xl overflow-hidden bg-zinc-900 border border-white/[0.08] hover:border-white/20 transition-all cursor-pointer select-none shadow-lg touch-pan-y"
                 style={cardFlowMode === 'horizontal' ? { touchAction: 'pan-x pan-y' } : undefined}
               >
-                <CoverArt track={list[0]} alt={name} className="w-full h-full" rounded="rounded-none" />
+                <CoverArt track={coverTrack} alt={name} className="w-full h-full" rounded="rounded-none" />
                 <div className="absolute inset-0 bg-gradient-to-t from-black/92 via-black/35 to-transparent pointer-events-none" />
                 <button
                   type="button"
@@ -2552,7 +2557,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                       title: name,
                       subtitle: `${list.length} ${translate(lang, 'tracks')}`,
                       tracks: list,
-                      cover: list[0]?.cover,
+                      cover: coverTrack?.cover,
                       target: { kind: 'genre', title: name, tracks: list },
                     });
                   }}
@@ -2570,7 +2575,8 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                   </p>
                 </div>
               </div>
-            ))}
+              );
+            })}
 
           {subtab === 'albums' &&
             sortedAlbums
@@ -2578,11 +2584,12 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
               .map(([name, list]) => {
                 const displayName = getCardLabel(`alb_${name}`, name);
                 const videoCount = list.filter(isVideoTrack).length;
+                const coverTrack = list.find((t) => t?.cover && !isGenericFallbackCover(t.cover)) || list[0];
                 const target: CollectionDetailTarget = {
                   kind: 'album',
                   title: name,
                   artist: list[0]?.artist,
-                  cover: list[0]?.cover,
+                  cover: coverTrack?.cover,
                   year: list[0]?.year,
                   genre: list[0]?.genre,
                   tracks: list,
@@ -2614,7 +2621,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                           cardKey: `alb_${name}`,
                           subtitle: `${list[0]?.artist || ''} · ${list.length} ${translate(lang, 'tracks')}`,
                           tracks: list,
-                          cover: list[0]?.cover,
+                          cover: coverTrack?.cover,
                           target,
                         });
                       }
@@ -2632,7 +2639,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                     }}
                   >
                     <div className="w-full aspect-square rounded-full overflow-hidden bg-zinc-900 shadow-md ring-1 ring-white/[0.06] relative">
-                      <CoverArt track={list[0]} alt={displayName} className="w-full h-full group-hover:scale-105 transition-transform duration-300" rounded="rounded-full" />
+                      <CoverArt track={coverTrack} alt={displayName} className="w-full h-full group-hover:scale-105 transition-transform duration-300" rounded="rounded-full" />
                       {videoCount > 0 && (
                         <span className="absolute bottom-1.5 right-1.5 px-1.5 py-0.5 rounded-full bg-black/75 border border-white/15 inline-flex items-center gap-0.5 text-[9px] font-bold text-white">
                           <Video className="w-2.5 h-2.5 mix-neon-icon" />
@@ -2664,7 +2671,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                             cardKey: `alb_${name}`,
                             subtitle: `${list[0]?.artist || ''} · ${list.length} ${translate(lang, 'tracks')}`,
                             tracks: list,
-                            cover: list[0]?.cover,
+                            cover: coverTrack?.cover,
                             target,
                           });
                         }}
@@ -2687,7 +2694,11 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
           {subtab === 'artists' &&
             sortedArtists.map((entry) => {
               const { name, tracks: list, imported } = entry;
-              const previewCover = imported?.cover || list[0]?.cover;
+              const coverTrack = list.find((t) => t?.cover && !isGenericFallbackCover(t.cover)) || list[0];
+              const previewCover =
+                imported?.cover && !isGenericFallbackCover(imported.cover)
+                  ? imported.cover
+                  : coverTrack?.cover || imported?.cover;
               const artKey = `art_${name.toLowerCase()}`;
               const selected = selectedCollectionKeys.has(artKey);
               const target: CollectionDetailTarget = {
@@ -2741,8 +2752,8 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                   }}
                 >
                   <div className="w-full aspect-square rounded-full overflow-hidden bg-zinc-900 shadow-md ring-1 ring-white/[0.06] flex items-center justify-center">
-                    {list[0] ? (
-                      <CoverArt track={list[0]} alt={name} className="w-full h-full group-hover:scale-105 transition-transform duration-300" rounded="rounded-full" />
+                    {coverTrack ? (
+                      <CoverArt track={coverTrack} alt={name} className="w-full h-full group-hover:scale-105 transition-transform duration-300" rounded="rounded-full" />
                     ) : previewCover ? (
                       <img
                         src={previewCover}
@@ -3542,7 +3553,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                 className="w-9 h-9 rounded-full text-[#070708] hover:bg-black/10 disabled:opacity-40 flex items-center justify-center shrink-0"
                 aria-label={translate(lang, 'favorites')}
               >
-                <Heart className="w-4 h-4 fill-current" />
+                <LikeStarsIcon className="w-4 h-4" filled />
               </button>
 
               {subtab === 'albums' && onHideAlbums && (
@@ -3673,7 +3684,12 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                     className="flex items-center gap-3 p-2 rounded-2xl bg-white/[0.04] border border-white/[0.06]"
                   >
                     <div className="w-10 h-10 rounded-xl overflow-hidden bg-zinc-900 shrink-0">
-                      <CoverArt track={list[0]} alt={name} className="w-full h-full" rounded="rounded-xl" />
+                      <CoverArt
+                        track={list.find((t) => t?.cover && !isGenericFallbackCover(t.cover)) || list[0]}
+                        alt={name}
+                        className="w-full h-full"
+                        rounded="rounded-xl"
+                      />
                     </div>
                     <div className="min-w-0 flex-1">
                       <p className="text-sm font-medium text-white truncate">{name}</p>

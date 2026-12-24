@@ -33,9 +33,10 @@ import {
   loadYtmCookie,
   syncYtmLibraryFromSession,
   syncYtmWithGoogleToken,
+  type YtmLibrarySnapshot,
   type YtmSessionStatus,
 } from '../../lib/ytmLibrary';
-import type { GoogleAccount, Track } from '../../types';
+import type { GoogleAccount, Track, YouTubeChannelSummary } from '../../types';
 
 interface YouTubeMusicSettingsPanelProps {
   es: boolean;
@@ -93,6 +94,7 @@ export function YouTubeMusicSettingsPanel({
     artists: number;
     songs: number;
   } | null>(null);
+  const [myChannel, setMyChannel] = useState<YouTubeChannelSummary | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [statusText, setStatusText] = useState(() => {
     try {
@@ -115,6 +117,7 @@ export function YouTubeMusicSettingsPanel({
   const refreshStatus = useCallback(async () => {
     const next = await fetchYtmSessionStatus();
     setStatus(next);
+    if (next.myChannel) setMyChannel(next.myChannel);
     setLoading(false);
     onSessionChange?.(next);
     return next;
@@ -127,8 +130,25 @@ export function YouTubeMusicSettingsPanel({
       setStatusText(msg);
       setSyncing(false);
     };
+    const onLibraryData = (e: Event) => {
+      const snap = (e as CustomEvent<YtmLibrarySnapshot>).detail;
+      if (snap?.myChannel) {
+        setMyChannel(snap.myChannel);
+      }
+      if (snap) {
+        setYtSyncSummary({
+          playlists: snap.playlists.length,
+          artists: snap.artists.length,
+          songs: snap.songs.length,
+        });
+      }
+    };
     window.addEventListener('melodic-ytm-status', onStatus);
-    return () => window.removeEventListener('melodic-ytm-status', onStatus);
+    window.addEventListener('melodic-ytm-library-data', onLibraryData);
+    return () => {
+      window.removeEventListener('melodic-ytm-status', onStatus);
+      window.removeEventListener('melodic-ytm-library-data', onLibraryData);
+    };
   }, [refreshStatus]);
 
   const detectedFormat = detectInnerTuneFormat(tokenInput);
@@ -164,6 +184,7 @@ export function YouTubeMusicSettingsPanel({
       if (sessionRes.ok && sessionRes.status) {
         activeSession = sessionRes.status;
         setStatus(sessionRes.status);
+        if (sessionRes.status.myChannel) setMyChannel(sessionRes.status.myChannel);
         onSessionChange?.(sessionRes.status);
         window.dispatchEvent(new CustomEvent('melodic-ytm-status-changed', { detail: sessionRes.status }));
       }
@@ -624,11 +645,44 @@ export function YouTubeMusicSettingsPanel({
                 <span>YouTube Music</span>
                 <span className="font-mono-tabular">
                   {es
-                    ? `${ytSyncSummary.playlists} playlists · ${ytSyncSummary.artists} artistas · ${ytSyncSummary.songs} me gusta`
-                    : `${ytSyncSummary.playlists} playlists · ${ytSyncSummary.artists} artists · ${ytSyncSummary.songs} liked`}
+                    ? `${ytSyncSummary.playlists} playlists · ${ytSyncSummary.artists} canales · ${ytSyncSummary.songs} me gusta`
+                    : `${ytSyncSummary.playlists} playlists · ${ytSyncSummary.artists} channels · ${ytSyncSummary.songs} liked`}
                 </span>
               </div>
             )}
+            {(myChannel || status?.channelId) && (() => {
+              const ch: YouTubeChannelSummary = myChannel || {
+                id: status!.channelId!,
+                title: status?.accountName || googleAccount?.name || 'Mi canal de YouTube Music',
+                handle: status?.accountHandle || undefined,
+                subtitle: status?.accountHandle || 'Mi canal de YouTube Music',
+                cover: status?.avatarUrl || googleAccount?.photoUrl || '',
+              };
+              return (
+                <div className="rounded-xl bg-zinc-950/70 border border-white/10 px-3 py-2.5 flex items-center justify-between gap-2.5">
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    {ch.cover ? (
+                      <img src={ch.cover} alt="" className="w-8 h-8 rounded-full object-cover shrink-0" referrerPolicy="no-referrer" />
+                    ) : (
+                      <div className="w-8 h-8 rounded-full bg-[#FF0033]/20 text-[#ff4d6d] flex items-center justify-center shrink-0">
+                        <YouTubeMusicIcon className="w-4 h-4" />
+                      </div>
+                    )}
+                    <div className="min-w-0">
+                      <p className="text-xs font-semibold text-white truncate">{ch.title}</p>
+                      <p className="text-[11px] text-zinc-400 truncate">{ch.subtitle}</p>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => window.dispatchEvent(new CustomEvent('melodic-open-yt-channel', { detail: ch }))}
+                    className="h-8 px-3 rounded-lg bg-white text-black text-xs font-semibold shrink-0 hover:bg-zinc-200 transition-colors"
+                  >
+                    {es ? 'Abrir mi canal' : 'Open channel'}
+                  </button>
+                </div>
+              );
+            })()}
             {gmailSummary && (
               <div className="rounded-xl bg-zinc-950/70 border border-white/10 p-3 space-y-2">
                 <div className="flex items-center justify-between gap-2">
@@ -760,22 +814,42 @@ export function YouTubeMusicSettingsPanel({
                   {status.hasDataSyncId ? ' · DataSync ID' : ''}
                 </p>
               </div>
-              <a
-                href={YTM_WEB_URL}
-                target="_blank"
-                rel="noopener noreferrer"
-                onClick={(e) =>
-                  handleExternalWebLink(
-                    e,
-                    YTM_WEB_URL,
-                    es ? 'Abriendo music.youtube.com…' : 'Opening music.youtube.com…'
-                  )
-                }
-                className="h-9 px-3 rounded-xl bg-white/10 hover:bg-white/15 text-xs font-semibold text-white inline-flex items-center gap-1.5 shrink-0"
-              >
-                <ExternalLink className="w-3.5 h-3.5" />
-                <span>{es ? 'Abrir web' : 'Open web'}</span>
-              </a>
+              <div className="flex items-center gap-1.5 shrink-0">
+                {(myChannel || status.channelId) && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const ch: YouTubeChannelSummary = myChannel || {
+                        id: status.channelId!,
+                        title: status.accountName || status.accountHandle || 'YouTube Music',
+                        handle: status.accountHandle || undefined,
+                        subtitle: status.accountHandle || 'YouTube Music',
+                        cover: status.avatarUrl || '',
+                      };
+                      window.dispatchEvent(new CustomEvent('melodic-open-yt-channel', { detail: ch }));
+                    }}
+                    className="h-9 px-3 rounded-xl bg-white text-black hover:bg-zinc-200 text-xs font-semibold inline-flex items-center gap-1.5 shrink-0"
+                  >
+                    <span>{es ? 'Mi canal' : 'Channel'}</span>
+                  </button>
+                )}
+                <a
+                  href={YTM_WEB_URL}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  onClick={(e) =>
+                    handleExternalWebLink(
+                      e,
+                      YTM_WEB_URL,
+                      es ? 'Abriendo music.youtube.com…' : 'Opening music.youtube.com…'
+                    )
+                  }
+                  className="h-9 px-3 rounded-xl bg-white/10 hover:bg-white/15 text-xs font-semibold text-white inline-flex items-center gap-1.5 shrink-0"
+                >
+                  <ExternalLink className="w-3.5 h-3.5" />
+                  <span>{es ? 'Abrir web' : 'Open web'}</span>
+                </a>
+              </div>
             </div>
 
             <p className="text-[11px] text-zinc-400">

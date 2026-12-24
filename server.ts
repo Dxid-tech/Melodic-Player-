@@ -435,7 +435,12 @@ async function searchYtMusicServer(query: string): Promise<RemoteTrack[]> {
     try {
       return await attempt();
     } catch {
-      return [];
+      try {
+        const webData = await ytWebPost('search', { query }, 8000);
+        return extractTracksFromYtJson(webData, 'yt_live', 'YouTube Music', 25);
+      } catch {
+        return [];
+      }
     }
   }
 }
@@ -1665,13 +1670,16 @@ function extractTracksFromYtJson(
     }
     const obj = node as Record<string, unknown>;
 
-    const vr = (obj.playlistPanelVideoRenderer || obj.playlistVideoRenderer) as Record<string, unknown> | undefined;
+    const vr = (obj.playlistPanelVideoRenderer || obj.playlistVideoRenderer || obj.videoRenderer) as
+      | Record<string, unknown>
+      | undefined;
 
     const vrUnplayable = Boolean(vr && (vr.unplayableText || vr.isPlayable === false));
     if (vr && !vrUnplayable && typeof vr.videoId === 'string' && /^[\w-]{11}$/.test(vr.videoId) && !seen.has(vr.videoId)) {
       seen.add(vr.videoId);
       const title = readRuns(vr.title) || `Track ${vr.videoId}`;
       const artist =
+        readRuns(vr.ownerText).split('•')[0]?.trim() ||
         readRuns(vr.shortBylineText).split('•')[0]?.trim() ||
         readRuns(vr.longBylineText).split('•')[0]?.trim() ||
         'YouTube Music';
@@ -2005,6 +2013,32 @@ async function startServer() {
   };
 
   app.use('/api', (req, res, next) => {
+    const originHeader = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : '';
+    const isTrustedOrigin = (() => {
+      if (!originHeader) return false;
+      try {
+        const parsed = new URL(originHeader);
+        if (
+          parsed.origin === 'https://localhost' ||
+          parsed.origin === 'http://localhost' ||
+          parsed.origin === 'capacitor://localhost' ||
+          parsed.origin === 'http://127.0.0.1' ||
+          parsed.origin === 'https://127.0.0.1'
+        ) {
+          return true;
+        }
+        const host = String(req.headers.host || '').trim().toLowerCase();
+        const fwdHost = String(req.headers['x-forwarded-host'] || '').split(',')[0].trim().toLowerCase();
+        if (host && parsed.host.toLowerCase() === host) return true;
+        if (fwdHost && parsed.host.toLowerCase() === fwdHost) return true;
+        const appUrl = process.env['APP_URL'];
+        if (appUrl && parsed.origin === new URL(appUrl).origin) return true;
+      } catch {
+        return false;
+      }
+      return false;
+    })();
+
     const isCookieAuthedPath =
       req.path.startsWith('/auth/') ||
       req.path.startsWith('/ytm/') ||
@@ -2016,6 +2050,20 @@ async function startServer() {
       req.path.startsWith('/soundcloud-audio/');
     if (isCookieAuthedPath) {
       res.setHeader('Cache-Control', 'no-store');
+      if (isTrustedOrigin && originHeader) {
+        res.setHeader('Access-Control-Allow-Origin', originHeader);
+        res.setHeader('Access-Control-Allow-Credentials', 'true');
+        res.setHeader('Vary', 'Origin');
+        res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+        res.setHeader(
+          'Access-Control-Allow-Headers',
+          'Content-Type, Authorization, Range, X-Requested-With'
+        );
+      }
+      if (req.method === 'OPTIONS') {
+        res.status(204).end();
+        return;
+      }
       next();
       return;
     }
@@ -2023,7 +2071,7 @@ async function startServer() {
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
     res.setHeader(
       'Access-Control-Allow-Headers',
-      'Content-Type, Authorization, Range'
+      'Content-Type, Authorization, Range, X-Requested-With'
     );
     res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
     if (req.method === 'OPTIONS') {
@@ -2472,14 +2520,17 @@ async function startServer() {
     status: number;
     accountName?: string;
     accountEmail?: string;
+    accountHandle?: string;
+    channelId?: string;
     avatarUrl?: string;
+    myChannel?: YtChannelSummary;
     error?: string;
   }> => {
     const headers = { Authorization: `Bearer ${accessToken}`, Accept: 'application/json' };
     const [infoResp, chanResp] = await Promise.allSettled([
       fetchWithTimeout('https://www.googleapis.com/oauth2/v3/userinfo', { headers }, 6000),
       fetchWithTimeout(
-        'https://www.googleapis.com/youtube/v3/channels?part=snippet&mine=true&maxResults=1',
+        'https://www.googleapis.com/youtube/v3/channels?part=snippet,statistics&mine=true&maxResults=1',
         { headers },
         6000
       ),
@@ -2487,7 +2538,10 @@ async function startServer() {
 
     let accountName: string | undefined;
     let accountEmail: string | undefined;
+    let accountHandle: string | undefined;
+    let channelId: string | undefined;
     let avatarUrl: string | undefined;
+    let myChannel: YtChannelSummary | undefined;
     let infoOk = false;
     let chanOk = false;
     let lastErrStatus = 401;
@@ -2516,17 +2570,46 @@ async function startServer() {
         chanOk = true;
         const chanData = (await chanResp.value.json().catch(() => ({}))) as {
           items?: Array<{
+            id?: string;
             snippet?: {
               title?: string;
               customUrl?: string;
+              description?: string;
               thumbnails?: Record<string, { url?: string }>;
+            };
+            statistics?: {
+              subscriberCount?: string;
+              videoCount?: string;
             };
           }>;
         };
-        const ch = chanData.items?.[0]?.snippet;
+        const firstItem = chanData.items?.[0];
+        const ch = firstItem?.snippet;
+        const chId = sanitizeYtChannelId(firstItem?.id || '');
+        if (chId) channelId = chId;
+        if (ch?.customUrl) {
+          accountHandle = ch.customUrl.startsWith('@') ? ch.customUrl : `@${ch.customUrl.replace(/^@+/, '')}`;
+        }
         if (ch?.title && !accountName) accountName = ch.title;
         const thumb = ch?.thumbnails?.high?.url || ch?.thumbnails?.medium?.url || ch?.thumbnails?.default?.url;
         if (!avatarUrl && thumb && /^https:\/\//i.test(thumb)) avatarUrl = thumb;
+        if (chId) {
+          const subsRaw = firstItem?.statistics?.subscriberCount;
+          const vidsRaw = firstItem?.statistics?.videoCount;
+          const subLabel = subsRaw ? `${subsRaw} suscriptores` : undefined;
+          const vidLabel = vidsRaw ? `${vidsRaw} vídeos` : undefined;
+          myChannel = {
+            id: chId,
+            title: ch?.title?.trim() || accountName || 'Mi canal de YouTube',
+            handle: accountHandle,
+            subscribers: subLabel,
+            videoCount: vidLabel,
+            subtitle: [accountHandle, subLabel, vidLabel].filter(Boolean).join(' · ') || 'Mi canal de YouTube Music',
+            cover: (thumb && /^https:\/\//i.test(thumb) ? thumb : avatarUrl) || '',
+            description: ch?.description?.trim() || undefined,
+            url: accountHandle ? `${YT_WEB_ORIGIN}/${accountHandle}` : `${YT_WEB_ORIGIN}/channel/${chId}`,
+          };
+        }
       } else {
         lastErrStatus = chanResp.value.status;
         const errBody = (await chanResp.value.json().catch(() => ({}))) as { error?: { message?: string } };
@@ -2542,7 +2625,7 @@ async function startServer() {
       };
     }
 
-    return { ok: true, status: 200, accountName, accountEmail, avatarUrl };
+    return { ok: true, status: 200, accountName, accountEmail, accountHandle, channelId, avatarUrl, myChannel };
   };
 
   const fetchYtmLibraryByGoogleToken = async (
@@ -2551,6 +2634,7 @@ async function startServer() {
     playlists: RemoteCollection[];
     artists: RemoteCollection[];
     songs: RemoteTrack[];
+    myChannel?: YtChannelSummary;
     errors: string[];
   }> => {
     const ytHeaders = { Authorization: `Bearer ${accessToken}`, Accept: 'application/json' };
@@ -2561,71 +2645,139 @@ async function startServer() {
     const songs: RemoteTrack[] = [];
     const seenSongs = new Set<string>();
     const errors: string[] = [];
+    let myChannel: YtChannelSummary | undefined;
+    let fatalAuthCount = 0;
 
-    // 1. Playlists (paginated up to 3 pages)
-    let plPageToken = '';
-    for (let page = 0; page < 3; page++) {
-      const qs = new URLSearchParams({
-        part: 'snippet,contentDetails',
-        mine: 'true',
-        maxResults: '50',
-      });
-      if (plPageToken) qs.set('pageToken', plPageToken);
-      const plResp = await fetchWithTimeout(
-        `https://www.googleapis.com/youtube/v3/playlists?${qs.toString()}`,
+    // 0. User's own YouTube / YouTube Music channel(s)
+    try {
+      const chResp = await fetchWithTimeout(
+        'https://www.googleapis.com/youtube/v3/channels?part=snippet,statistics&mine=true&maxResults=10',
         { headers: ytHeaders },
         8000
       );
-      if (plResp.status === 401) {
-        const err = new Error('Tu sesión de Google / YouTube caducó. Vuelve a iniciar sesión.') as Error & {
-          status?: number;
-          code?: string;
+      if (chResp.status === 401) {
+        fatalAuthCount++;
+      } else if (chResp.ok) {
+        const chData = (await chResp.json().catch(() => ({}))) as {
+          items?: Array<{
+            id?: string;
+            snippet?: {
+              title?: string;
+              customUrl?: string;
+              description?: string;
+              thumbnails?: Record<string, { url?: string }>;
+            };
+            statistics?: {
+              subscriberCount?: string;
+              videoCount?: string;
+            };
+          }>;
         };
-        err.status = 401;
-        err.code = 'AUTH_EXPIRED';
-        throw err;
+        for (const item of chData.items || []) {
+          const chId = sanitizeYtChannelId(item.id || '');
+          const title = item.snippet?.title?.trim();
+          if (!chId || !title) continue;
+          const rawHandle = item.snippet?.customUrl?.trim() || '';
+          const handle = rawHandle ? (rawHandle.startsWith('@') ? rawHandle : `@${rawHandle.replace(/^@+/, '')}`) : undefined;
+          const th = item.snippet?.thumbnails;
+          const cover = th?.high?.url || th?.medium?.url || th?.default?.url || '';
+          const subsRaw = item.statistics?.subscriberCount;
+          const vidsRaw = item.statistics?.videoCount;
+          const subLabel = subsRaw ? `${subsRaw} suscriptores` : undefined;
+          const vidLabel = vidsRaw ? `${vidsRaw} vídeos` : undefined;
+          if (!myChannel) {
+            myChannel = {
+              id: chId,
+              title,
+              handle,
+              subscribers: subLabel,
+              videoCount: vidLabel,
+              subtitle: [handle, subLabel, vidLabel].filter(Boolean).join(' · ') || 'Mi canal de YouTube Music',
+              cover,
+              description: item.snippet?.description?.trim() || undefined,
+              url: handle ? `${YT_WEB_ORIGIN}/${handle}` : `${YT_WEB_ORIGIN}/channel/${chId}`,
+            };
+          }
+          if (!seenArt.has(chId)) {
+            seenArt.add(chId);
+            artists.push({
+              kind: 'artist',
+              id: chId,
+              title,
+              subtitle: handle ? `${handle} · Mi canal` : 'Mi canal de YouTube Music',
+              cover,
+            });
+          }
+        }
+      } else {
+        errors.push(`channel: HTTP ${chResp.status}`);
       }
-      if (plResp.status === 403) {
-        const errJson = (await plResp.json().catch(() => ({}))) as { error?: { message?: string } };
-        const err = new Error(
-          errJson?.error?.message ||
-            'Tu cuenta necesita permiso de lectura de YouTube (youtube.readonly) o habilitar YouTube Data API v3.'
-        ) as Error & { status?: number };
-        err.status = 403;
-        throw err;
-      }
-      if (!plResp.ok) {
-        errors.push(`playlists: HTTP ${plResp.status}`);
-        break;
-      }
-      const plData = (await plResp.json().catch(() => ({}))) as {
-        nextPageToken?: string;
-        items?: Array<{
-          id?: string;
-          snippet?: {
-            title?: string;
-            channelTitle?: string;
-            thumbnails?: Record<string, { url?: string }>;
-          };
-          contentDetails?: { itemCount?: number };
-        }>;
-      };
-      for (const item of plData.items || []) {
-        if (!item.id || !item.snippet?.title || seenPl.has(item.id)) continue;
-        seenPl.add(item.id);
-        const th = item.snippet.thumbnails;
-        const cover = th?.maxres?.url || th?.high?.url || th?.medium?.url || th?.default?.url || '';
-        const count = item.contentDetails?.itemCount ?? 0;
-        playlists.push({
-          kind: 'playlist',
-          id: item.id,
-          title: item.snippet.title,
-          subtitle: `${count} tracks${item.snippet.channelTitle ? ` · ${item.snippet.channelTitle}` : ''}`,
-          cover,
+    } catch {
+      // Continue syncing playlists/subscriptions/liked
+    }
+
+    // 1. Playlists (paginated up to 3 pages)
+    try {
+      let plPageToken = '';
+      for (let page = 0; page < 3; page++) {
+        const qs = new URLSearchParams({
+          part: 'snippet,contentDetails',
+          mine: 'true',
+          maxResults: '50',
         });
+        if (plPageToken) qs.set('pageToken', plPageToken);
+        const plResp = await fetchWithTimeout(
+          `https://www.googleapis.com/youtube/v3/playlists?${qs.toString()}`,
+          { headers: ytHeaders },
+          8000
+        );
+        if (plResp.status === 401) {
+          fatalAuthCount++;
+          break;
+        }
+        if (plResp.status === 403) {
+          const errJson = (await plResp.json().catch(() => ({}))) as { error?: { message?: string } };
+          errors.push(
+            errJson?.error?.message ||
+              'Permiso de lectura de playlists no concedido (youtube.readonly).'
+          );
+          break;
+        }
+        if (!plResp.ok) {
+          errors.push(`playlists: HTTP ${plResp.status}`);
+          break;
+        }
+        const plData = (await plResp.json().catch(() => ({}))) as {
+          nextPageToken?: string;
+          items?: Array<{
+            id?: string;
+            snippet?: {
+              title?: string;
+              channelTitle?: string;
+              thumbnails?: Record<string, { url?: string }>;
+            };
+            contentDetails?: { itemCount?: number };
+          }>;
+        };
+        for (const item of plData.items || []) {
+          if (!item.id || !item.snippet?.title || seenPl.has(item.id)) continue;
+          seenPl.add(item.id);
+          const th = item.snippet.thumbnails;
+          const cover = th?.maxres?.url || th?.high?.url || th?.medium?.url || th?.default?.url || '';
+          const count = item.contentDetails?.itemCount ?? 0;
+          playlists.push({
+            kind: 'playlist',
+            id: item.id,
+            title: item.snippet.title,
+            subtitle: `${count} tracks${item.snippet.channelTitle ? ` · ${item.snippet.channelTitle}` : ''}`,
+            cover,
+          });
+        }
+        if (!plData.nextPageToken) break;
+        plPageToken = plData.nextPageToken;
       }
-      if (!plData.nextPageToken) break;
-      plPageToken = plData.nextPageToken;
+    } catch {
+      errors.push('playlists: network error');
     }
 
     // 2. Subscribed artists / channels (paginated up to 2 pages)
@@ -2643,6 +2795,10 @@ async function startServer() {
           { headers: ytHeaders },
           8000
         );
+        if (subResp.status === 401) {
+          fatalAuthCount++;
+          break;
+        }
         if (!subResp.ok) break;
         const subData = (await subResp.json().catch(() => ({}))) as {
           nextPageToken?: string;
@@ -2692,6 +2848,10 @@ async function startServer() {
           { headers: ytHeaders },
           8000
         );
+        if (likedResp.status === 401) {
+          fatalAuthCount++;
+          break;
+        }
         if (!likedResp.ok) break;
         const likedData = (await likedResp.json().catch(() => ({}))) as {
           nextPageToken?: string;
@@ -2782,7 +2942,23 @@ async function startServer() {
       // Liked tracks fallback is best-effort
     }
 
-    return { playlists, artists, songs, errors };
+    if (fatalAuthCount >= 2 && !myChannel && playlists.length === 0 && artists.length === 0 && songs.length === 0) {
+      const err = new Error('Tu sesión de Google / YouTube caducó. Vuelve a iniciar sesión.') as Error & {
+        status?: number;
+        code?: string;
+      };
+      err.status = 401;
+      err.code = 'AUTH_EXPIRED';
+      throw err;
+    }
+
+    if (!myChannel && playlists.length === 0 && artists.length === 0 && songs.length === 0 && errors.length > 0) {
+      const err = new Error(errors[0]) as Error & { status?: number };
+      err.status = 403;
+      throw err;
+    }
+
+    return { playlists, artists, songs, myChannel, errors };
   };
 
   // Safe session status for YouTube Music / InnerTune (never exposes stored credentials)
@@ -2822,6 +2998,7 @@ async function startServer() {
       accountName?: string;
       accountEmail?: string;
       accountHandle?: string;
+      channelId?: string;
       avatarUrl?: string;
     } = {};
 
@@ -2833,7 +3010,7 @@ async function startServer() {
         ]);
         const info = menuResult.status === 'fulfilled' ? extractYtmAccountInfo(menuResult.value) : {};
         const libSignedOut = libResult.status === 'fulfilled' && isYtmResponseSignedOut(libResult.value);
-        const hasVerified = Boolean(info.accountName || info.accountEmail || info.accountHandle);
+        const hasVerified = Boolean(info.accountName || info.accountEmail || info.accountHandle || info.channelId);
         return { menuResult, libResult, info, libSignedOut, hasVerified };
       };
 
@@ -2865,9 +3042,16 @@ async function startServer() {
             if (prevSid) deleteYtmSession(prevSid);
             const sessionId = crypto.randomBytes(32).toString('hex');
             const saved = saveYtmSession(sessionId, {
-              credential: { ...activeCred, authMode: 'oauth' },
+              credential: {
+                ...activeCred,
+                authMode: 'oauth',
+                accountHandle: gCheck.accountHandle || activeCred.accountHandle,
+                channelId: gCheck.channelId || activeCred.channelId,
+              },
               accountName: gCheck.accountName || activeCred.accountName,
               accountEmail: gCheck.accountEmail || activeCred.accountEmail,
+              accountHandle: gCheck.accountHandle || activeCred.accountHandle,
+              channelId: gCheck.channelId || activeCred.channelId,
               avatarUrl: gCheck.avatarUrl,
               gmailEmail: gCheck.accountEmail,
             });
@@ -2875,7 +3059,7 @@ async function startServer() {
               ...getYtmCookieOpts(req),
               maxAge: 30 * 24 * 60 * 60 * 1000,
             });
-            res.json({ ok: true, ...getSafeYtmStatus(saved) });
+            res.json({ ok: true, ...getSafeYtmStatus(saved), myChannel: gCheck.myChannel || null });
             return;
           }
         }
@@ -2900,9 +3084,16 @@ async function startServer() {
             if (prevSid) deleteYtmSession(prevSid);
             const sessionId = crypto.randomBytes(32).toString('hex');
             const saved = saveYtmSession(sessionId, {
-              credential: { ...activeCred, authMode: 'oauth' },
+              credential: {
+                ...activeCred,
+                authMode: 'oauth',
+                accountHandle: gCheck.accountHandle || activeCred.accountHandle,
+                channelId: gCheck.channelId || activeCred.channelId,
+              },
               accountName: gCheck.accountName || activeCred.accountName,
               accountEmail: gCheck.accountEmail || activeCred.accountEmail,
+              accountHandle: gCheck.accountHandle || activeCred.accountHandle,
+              channelId: gCheck.channelId || activeCred.channelId,
               avatarUrl: gCheck.avatarUrl,
               gmailEmail: gCheck.accountEmail,
             });
@@ -2910,7 +3101,7 @@ async function startServer() {
               ...getYtmCookieOpts(req),
               maxAge: 30 * 24 * 60 * 60 * 1000,
             });
-            res.json({ ok: true, ...getSafeYtmStatus(saved) });
+            res.json({ ok: true, ...getSafeYtmStatus(saved), myChannel: gCheck.myChannel || null });
             return;
           }
         }
@@ -2936,10 +3127,14 @@ async function startServer() {
           ? body.gmailEmail.trim()
           : undefined;
       const saved = saveYtmSession(sessionId, {
-        credential: activeCred,
+        credential: {
+          ...activeCred,
+          channelId: accountInfo.channelId || activeCred.channelId,
+        },
         accountName: accountInfo.accountName || activeCred.accountName,
         accountEmail: accountInfo.accountEmail || activeCred.accountEmail,
         accountHandle: accountInfo.accountHandle || activeCred.accountHandle,
+        channelId: accountInfo.channelId || activeCred.channelId,
         avatarUrl: accountInfo.avatarUrl,
         gmailEmail,
       });
@@ -3003,9 +3198,13 @@ async function startServer() {
           authMode: 'oauth',
           accountName: check.accountName || fallbackName,
           accountEmail: check.accountEmail || fallbackEmail,
+          accountHandle: check.accountHandle,
+          channelId: check.channelId,
         },
         accountName: check.accountName || fallbackName,
         accountEmail: check.accountEmail || fallbackEmail,
+        accountHandle: check.accountHandle,
+        channelId: check.channelId,
         avatarUrl: check.avatarUrl || fallbackAvatar,
         gmailEmail: check.accountEmail || fallbackEmail,
       });
@@ -3014,7 +3213,7 @@ async function startServer() {
         ...getYtmCookieOpts(req),
         maxAge: 30 * 24 * 60 * 60 * 1000,
       });
-      res.json({ ok: true, ...getSafeYtmStatus(saved) });
+      res.json({ ok: true, ...getSafeYtmStatus(saved), myChannel: check.myChannel || null });
     } catch (err) {
       res.status(502).json({
         error: err instanceof Error ? err.message : 'No se pudo iniciar sesión con YouTube Music.',
@@ -3022,7 +3221,7 @@ async function startServer() {
     }
   });
 
-  // Sync YouTube Music library using the HttpOnly server-side InnerTune or OAuth session
+  // Sync YouTube Music library using the HttpOnly server-side InnerTune or OAuth session (or Bearer fallback)
   app.post('/api/ytm/sync', async (req, res) => {
     if (!isAllowedYtmRequestOrigin(req)) {
       res.status(403).json({ error: 'Forbidden origin' });
@@ -3030,15 +3229,25 @@ async function startServer() {
     }
     const sid = req.cookies?.[YTM_SESSION_COOKIE_NAME] as string | undefined;
     const session = getYtmSession(sid);
-    if (!session) {
+    const authHeader = String(req.headers.authorization || '').trim();
+    const bearerMatch = authHeader.match(/^Bearer\s+(.+)$/i);
+    const headerBearer = bearerMatch?.[1]?.trim() || '';
+
+    if (!session && (!headerBearer || headerBearer.length < 20)) {
       res.status(401).json({ error: 'No hay sesión activa de YouTube Music.' });
       return;
     }
     const type = String((req.body as { type?: string } | undefined)?.type || 'all');
     try {
-      if (session.credential.authMode === 'oauth' && session.credential.bearerToken) {
+      const oauthToken =
+        session?.credential.authMode === 'oauth' && session.credential.bearerToken
+          ? session.credential.bearerToken
+          : !session && headerBearer
+          ? headerBearer
+          : '';
+      if (oauthToken) {
         try {
-          const gLib = await fetchYtmLibraryByGoogleToken(session.credential.bearerToken);
+          const gLib = await fetchYtmLibraryByGoogleToken(oauthToken);
           if (type === 'playlists') {
             res.json({ items: gLib.playlists });
             return;
@@ -3056,8 +3265,10 @@ async function startServer() {
         } catch (oauthErr) {
           const status = (oauthErr as { status?: number })?.status;
           if (status === 401) {
-            deleteYtmSession(sid);
-            res.clearCookie(YTM_SESSION_COOKIE_NAME, getYtmCookieOpts(req));
+            if (sid) {
+              deleteYtmSession(sid);
+              res.clearCookie(YTM_SESSION_COOKIE_NAME, getYtmCookieOpts(req));
+            }
             res.status(401).json({
               error: 'Tu sesión de Google / YouTube Music caducó. Vuelve a iniciar sesión.',
             });
@@ -3065,6 +3276,11 @@ async function startServer() {
           }
           throw oauthErr;
         }
+      }
+
+      if (!session) {
+        res.status(401).json({ error: 'No hay sesión activa de YouTube Music.' });
+        return;
       }
 
       if (type === 'songs' || type === 'playlists' || type === 'artists') {
@@ -3101,11 +3317,40 @@ async function startServer() {
         });
         return;
       }
-      res.json({ playlists, artists, songs, errors });
+      let myChannel: YtChannelSummary | undefined;
+      const chId = sanitizeYtChannelId(session.channelId || session.credential.channelId || '');
+      if (chId) {
+        myChannel = {
+          id: chId,
+          title: session.accountName || session.credential.accountName || 'Mi canal de YouTube Music',
+          handle: session.accountHandle || session.credential.accountHandle,
+          subtitle:
+            [session.accountHandle || session.credential.accountHandle, 'Mi canal de YouTube Music']
+              .filter(Boolean)
+              .join(' · ') || 'Mi canal de YouTube Music',
+          cover: session.avatarUrl || '',
+          url:
+            session.accountHandle || session.credential.accountHandle
+              ? `${YT_WEB_ORIGIN}/${session.accountHandle || session.credential.accountHandle}`
+              : `${YT_WEB_ORIGIN}/channel/${chId}`,
+        };
+        if (!artists.some((a) => a.id === chId)) {
+          artists.unshift({
+            kind: 'artist',
+            id: chId,
+            title: myChannel.title,
+            subtitle: myChannel.subtitle || 'Mi canal de YouTube Music',
+            cover: myChannel.cover || '',
+          });
+        }
+      }
+      res.json({ playlists, artists, songs, myChannel, errors });
     } catch (err) {
       if ((err as { code?: string })?.code === 'AUTH_EXPIRED') {
-        deleteYtmSession(sid);
-        res.clearCookie(YTM_SESSION_COOKIE_NAME, getYtmCookieOpts(req));
+        if (sid) {
+          deleteYtmSession(sid);
+          res.clearCookie(YTM_SESSION_COOKIE_NAME, getYtmCookieOpts(req));
+        }
         res.status(401).json({ error: 'Tu sesión de YouTube Music caducó. Vuelve a conectar.' });
         return;
       }

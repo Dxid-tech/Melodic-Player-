@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { BadgeCheck, Bell, BellRing, BoxSelect, Check, Disc3, ExternalLink, Filter, Heart, Loader2, MoreVertical, Play, Plus, Radio, Search, SearchX, Shuffle, Tv, User, X } from 'lucide-react';
+import { BadgeCheck, Bell, BellRing, BoxSelect, Check, Disc3, ExternalLink, Filter, Loader2, MoreVertical, Play, Plus, Radio, Search, SearchX, Shuffle, Tv, User, X } from 'lucide-react';
 import { CoverArt } from './CoverArt';
+import { LikeStarsIcon } from './LikeStarsIcon';
 import type { CollectionDetailTarget } from './CollectionDetailView';
 import { PlaylistSongAdderModal } from './PlaylistSongAdderModal';
 import { formatTime } from '../lib/importers';
@@ -177,7 +178,7 @@ export const SearchView: React.FC<SearchViewProps> = ({
         <div className="flex items-center justify-between px-4 py-2">
           <p className="text-[11px] uppercase tracking-wider text-zinc-500 inline-flex items-center gap-1.5">
             <Tv className="w-3.5 h-3.5" />
-            <span>{es ? 'Canales de YouTube' : 'YouTube Channels'}</span>
+            <span>{es ? 'Canales de YouTube Music' : 'YouTube Music Channels'}</span>
           </p>
           {compact && items.length > 3 && (
             <button
@@ -256,7 +257,7 @@ export const SearchView: React.FC<SearchViewProps> = ({
     { id: 'tracks', label: translate(lang, 'tracks') },
     { id: 'albums', label: translate(lang, 'albums') },
     { id: 'playlists', label: translate(lang, 'playlists') },
-    { id: 'channels', label: es ? 'Canales' : 'Channels' },
+    { id: 'channels', label: 'YouTube Music' },
     { id: 'all', label: translate(lang, 'all') },
   ];
 
@@ -360,7 +361,7 @@ export const SearchView: React.FC<SearchViewProps> = ({
             aria-label={translate(lang, 'favorites')}
             title={translate(lang, 'favorites')}
           >
-            <Heart className="w-[20px] h-[20px] text-zinc-200" strokeWidth={2} />
+            <LikeStarsIcon className="w-[21px] h-[21px] text-zinc-200" strokeWidth={2} />
           </button>
 
           <button
@@ -393,7 +394,7 @@ export const SearchView: React.FC<SearchViewProps> = ({
           </button>
 
           {[
-            { id: 'channels' as SearchChip, label: es ? 'Canales' : 'Channels' },
+            { id: 'channels' as SearchChip, label: 'YouTube Music' },
             { id: 'artists' as SearchChip, label: es ? 'Artistas' : translate(lang, 'artists') },
             { id: 'albums' as SearchChip, label: translate(lang, 'albums') },
             { id: 'tracks' as SearchChip, label: es ? 'Pistas' : translate(lang, 'tracks') },
@@ -451,46 +452,114 @@ export const SearchView: React.FC<SearchViewProps> = ({
         </div>
       )}
 
-      {activeChip === 'channels' ? (
-        <div className="space-y-3">
-          {youtubeChannels.length === 0 && !youtubeChannelsLoading ? (
-            <div className="flex-1 min-h-[45vh] flex flex-col items-center justify-center gap-3 text-center px-4">
-              <div
-                className="w-14 h-14 rounded-full flex items-center justify-center bg-white/[0.08] border border-white/[0.10]"
-              >
-                <Tv className="w-6 h-6 text-zinc-300" />
-              </div>
-              <p className="text-sm font-semibold text-white">
-                {query.trim()
-                  ? (es ? 'No se encontraron canales' : 'No channels found')
-                  : (es ? 'Busca un canal de YouTube' : 'Search a YouTube channel')}
-              </p>
-              <p className="text-xs text-zinc-400 max-w-xs">
-                {es
-                  ? 'Escribe un nombre, un @handle o pega el enlace de un canal para cargar todos sus vídeos, Shorts, directos y playlists.'
-                  : 'Type a channel name, @handle, or paste a channel link to load all its videos, Shorts, live streams, and playlists.'}
-              </p>
-            </div>
-          ) : (
-            <>
-              {renderChannelList(youtubeChannels, false)}
-              {youtubeChannelsHasMore && onLoadMoreYouTubeChannels && (
-                <div className="flex justify-center pt-1 pb-2">
-                  <button
-                    type="button"
-                    disabled={youtubeChannelsLoading}
-                    onClick={onLoadMoreYouTubeChannels}
-                    className="h-9 px-5 rounded-full bg-white/[0.08] hover:bg-white/[0.15] border border-white/[0.10] text-xs font-semibold text-white inline-flex items-center gap-2 disabled:opacity-60 transition-colors"
-                  >
-                    {youtubeChannelsLoading && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
-                    <span>{es ? 'Cargar más canales' : 'Load more channels'}</span>
-                  </button>
+      {activeChip === 'channels' ? (() => {
+        const ytTracks = safeTracks.filter((t) => t.platform === 'youtube');
+        const hasAnyYtContent =
+          youtubeChannels.length > 0 ||
+          ytTracks.length > 0 ||
+          remoteCollections.length > 0;
+        return (
+          <div className="space-y-3">
+            {!hasAnyYtContent && !youtubeChannelsLoading && !isSearching ? (
+              <div className="flex-1 min-h-[45vh] flex flex-col items-center justify-center gap-3 text-center px-4">
+                <div className="w-14 h-14 rounded-full flex items-center justify-center bg-white/[0.08] border border-white/[0.10]">
+                  <Tv className="w-6 h-6 text-zinc-300" />
                 </div>
-              )}
-            </>
-          )}
-        </div>
-      ) : activeChip === 'playlists' ? (
+                <p className="text-sm font-semibold text-white">
+                  {query.trim()
+                    ? (es ? 'Sin resultados en YouTube Music' : 'No YouTube Music results')
+                    : (es ? 'Explora YouTube Music' : 'Explore YouTube Music')}
+                </p>
+                <p className="text-xs text-zinc-400 max-w-xs">
+                  {es
+                    ? 'Busca canciones, artistas, @handles o pega un enlace de canal o playlist para cargarlo dentro de Melodic.'
+                    : 'Search songs, artists, @handles, or paste a channel or playlist link to load it inside Melodic.'}
+                </p>
+              </div>
+            ) : (
+              <>
+                {youtubeChannels.length > 0 && renderChannelList(youtubeChannels, false)}
+                {youtubeChannelsHasMore && onLoadMoreYouTubeChannels && (
+                  <div className="flex justify-center pt-1 pb-1">
+                    <button
+                      type="button"
+                      disabled={youtubeChannelsLoading}
+                      onClick={onLoadMoreYouTubeChannels}
+                      className="h-9 px-5 rounded-full bg-white/[0.08] hover:bg-white/[0.15] border border-white/[0.10] text-xs font-semibold text-white inline-flex items-center gap-2 disabled:opacity-60 transition-colors"
+                    >
+                      {youtubeChannelsLoading && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                      <span>{es ? 'Cargar más canales' : 'Load more channels'}</span>
+                    </button>
+                  </div>
+                )}
+                {ytTracks.length > 0 && (
+                  <div className="divide-y divide-white/[0.05] rounded-2xl bg-[#0e0e10] border border-white/[0.06] overflow-hidden">
+                    <p className="px-4 py-2 text-[11px] uppercase tracking-wider text-zinc-500">
+                      {es ? 'Canciones en YouTube Music' : 'YouTube Music Songs'}
+                    </p>
+                    {ytTracks.slice(0, visibleLimit).map((track, idx) => {
+                      const active = track.id === currentTrackId;
+                      return (
+                        <div
+                          key={`ytm_ch_${track.id}_${idx}`}
+                          {...createTapAndLongPressHandlers(
+                            () => onPlayQueue(ytTracks, idx),
+                            () => onOpenContext(track)
+                          )}
+                          role="button"
+                          tabIndex={0}
+                          className={`flex items-center gap-3.5 px-4 py-2.5 cursor-pointer hover:bg-white/[0.04] transition-colors select-none touch-pan-y ${
+                            active ? 'bg-white/[0.06]' : ''
+                          }`}
+                        >
+                          <CoverArt track={track} alt={track.title} className="w-12 h-12" rounded="rounded-lg" zoom />
+                          <div className="min-w-0 flex-1">
+                            <p className="text-sm font-semibold truncate" style={active ? { color: accentColor } : undefined}>
+                              {track.title}
+                            </p>
+                            <p className="text-xs text-zinc-400 truncate mt-0.5">
+                              {track.artist || 'YouTube Music'}
+                              {track.album ? ` · ${track.album}` : ''}
+                            </p>
+                          </div>
+                          <span className="text-xs font-mono-tabular text-zinc-500 hidden sm:inline shrink-0">
+                            {track.duration > 0 ? formatTime(track.duration) : 'YT MUSIC'}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onStartRadio(track);
+                            }}
+                            className="min-w-[44px] min-h-[44px] flex items-center justify-center rounded-full text-zinc-400 hover:text-white hover:bg-white/10 transition-colors shrink-0"
+                            aria-label={`${translate(lang, 'startRadio')} · ${track.title}`}
+                            title={translate(lang, 'startRadio')}
+                          >
+                            <Radio className="w-4 h-4" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onOpenContext(track);
+                            }}
+                            className="min-w-[44px] min-h-[44px] flex items-center justify-center rounded-full text-zinc-400 hover:text-white hover:bg-white/10 transition-colors shrink-0"
+                            aria-label="Track options"
+                          >
+                            <MoreVertical className="w-4 h-4" />
+                          </button>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+                {remoteSection('playlist')}
+                {remoteSection('artist')}
+              </>
+            )}
+          </div>
+        );
+      })() : activeChip === 'playlists' ? (
         <div className="space-y-3">
           {onAddTrackToPlaylist && (
             <div className="flex items-center justify-end">
@@ -708,7 +777,7 @@ export const SearchView: React.FC<SearchViewProps> = ({
             )}
           </div>
         )
-      ) : tracks.length === 0 && !isSearching ? (
+      ) : tracks.length === 0 && youtubeChannels.length === 0 && !isSearching ? (
         <div className="flex-1 min-h-[52vh] flex flex-col items-center justify-center gap-3 text-center">
           <div
             className="w-16 h-16 rounded-full flex items-center justify-center shadow-lg"
@@ -724,6 +793,7 @@ export const SearchView: React.FC<SearchViewProps> = ({
       ) : (
         <div className="space-y-3">
           {activeChip === 'all' && youtubeChannels.length > 0 && renderChannelList(youtubeChannels, true)}
+          {tracks.length > 0 && (
           <div className="divide-y divide-white/[0.05] rounded-2xl bg-[#0e0e10] border border-white/[0.06] overflow-hidden">
             {safeTracks.slice(0, visibleLimit).map((track, idx) => {
               const active = track.id === currentTrackId;
@@ -781,6 +851,7 @@ export const SearchView: React.FC<SearchViewProps> = ({
               );
             })}
           </div>
+          )}
 
           {safeTracks.length > visibleLimit && (
             <div ref={loadSentinelRef} className="h-8 flex items-center justify-center touch-pan-y" aria-hidden="true">

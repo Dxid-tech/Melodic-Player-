@@ -387,6 +387,7 @@ input[type="range"].melodic-eq-range {
   appearance: none;
   background: transparent;
   cursor: pointer;
+  touch-action: pan-y;
 }
 
 input[type="range"].melodic-eq-range::-webkit-slider-runnable-track {
@@ -521,3 +522,36 @@ html {
   -webkit-text-size-adjust: 100%;
   text-size-adjust: 100%;
 }
+
+@keyframes melodic-marquee-scroll {
+  0%,
+  10% {
+    transform: translate3d(0, 0, 0);
+  }
+  100% {
+    transform: translate3d(-50%, 0, 0);
+  }
+}
+
+.melodic-marquee-viewport {
+  -webkit-mask-image: linear-gradient(90deg, transparent 0%, #000 3%, #000 90%, transparent 100%);
+  mask-image: linear-gradient(90deg, transparent 0%, #000 3%, #000 90%, transparent 100%);
+}
+
+.melodic-marquee-track {
+  animation: melodic-marquee-scroll var(--marquee-duration, 12s) linear infinite;
+  will-change: transform;
+}
+
+@media (hover: hover) {
+  .melodic-marquee-viewport:hover .melodic-marquee-track {
+    animation-play-state: paused;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .melodic-marquee-track {
+    animation-duration: 28s;
+  }
+}
+

@@ -61,6 +61,12 @@ export interface NativePlaybackPayload {
   playbackRate?: number;
 }
 
+export interface NativeEqualizerPayload {
+  enabled: boolean;
+  preamp: number;
+  gains: number[];
+}
+
 export interface NativeBackgroundStartPayload {
   url: string;
   mediaStoreId?: number;
@@ -72,6 +78,9 @@ export interface NativeBackgroundStartPayload {
   artist: string;
   album: string;
   cover: string;
+  eqEnabled?: boolean;
+  eqPreamp?: number;
+  eqGains?: number[];
 }
 
 export interface NativeBackgroundState {
@@ -166,6 +175,7 @@ interface MelodicAudioNativePlugin {
     body?: string;
   }): Promise<{ status: number; body: string }>;
   updatePlayback(options: NativePlaybackPayload): Promise<void>;
+  setNativeEqualizer(options: NativeEqualizerPayload): Promise<void>;
   startNativeBackground(options: NativeBackgroundStartPayload): Promise<{ started?: boolean }>;
   stopNativeBackground(): Promise<Partial<NativeBackgroundState>>;
   getNativeBackgroundState(): Promise<Partial<NativeBackgroundState>>;
@@ -178,6 +188,15 @@ interface MelodicAudioNativePlugin {
     manufacturer?: string;
   }>;
   openAutostartSettings(): Promise<{ opened?: boolean; screen?: string }>;
+  consumePendingLaunchUrl(): Promise<{ url?: string }>;
+  openDefaultLinksSettings(): Promise<{ opened?: boolean }>;
+  shareMediaWithCard(options: {
+    title: string;
+    text: string;
+    url?: string;
+    imageBase64?: string;
+    fileName?: string;
+  }): Promise<{ shared?: boolean; withImage?: boolean; error?: string }>;
   stopPlayback(): Promise<void>;
   addListener(
     eventName: 'mediaAction',
@@ -190,6 +209,10 @@ interface MelodicAudioNativePlugin {
   addListener(
     eventName: 'appBackground',
     listenerFunc: (event: NativeAppBackgroundEvent) => void
+  ): Promise<PluginListenerHandle>;
+  addListener(
+    eventName: 'incomingUrl',
+    listenerFunc: (event: { url?: string }) => void
   ): Promise<PluginListenerHandle>;
 }
 
@@ -662,6 +685,15 @@ export function syncNativeBackgroundPlayback(payload: NativePlaybackPayload): vo
   }
 }
 
+export function syncNativeEqualizer(payload: NativeEqualizerPayload): void {
+  if (!isAndroidApkRuntime()) return;
+  try {
+    void MelodicAudio.setNativeEqualizer(payload).catch(() => {});
+  } catch {
+    // Ignore when native plugin is unavailable
+  }
+}
+
 export async function startNativeBackgroundPlayback(
   payload: NativeBackgroundStartPayload
 ): Promise<boolean> {
@@ -804,6 +836,87 @@ export function stopNativeBackgroundPlayback(): void {
   } catch {
     // Ignore when native plugin is unavailable
   }
+}
+
+export async function consumeAndroidLaunchUrl(): Promise<string> {
+  if (!isAndroidApkRuntime()) return '';
+  try {
+    const res = await MelodicAudio.consumePendingLaunchUrl();
+    return String(res?.url || '').trim();
+  } catch {
+    return '';
+  }
+}
+
+export async function openAndroidDefaultLinksSettings(): Promise<boolean> {
+  if (!isAndroidApkRuntime()) return false;
+  try {
+    const res = await MelodicAudio.openDefaultLinksSettings();
+    return Boolean(res?.opened);
+  } catch {
+    return false;
+  }
+}
+
+export async function shareNativeMediaWithCard(options: {
+  title: string;
+  text: string;
+  url?: string;
+  imageBase64?: string;
+  fileName?: string;
+}): Promise<{ shared: boolean; withImage?: boolean; error?: string }> {
+  if (!isAndroidApkRuntime()) return { shared: false };
+  try {
+    const res = await MelodicAudio.shareMediaWithCard(options);
+    return {
+      shared: Boolean(res?.shared),
+      withImage: Boolean(res?.withImage),
+      error: res?.error,
+    };
+  } catch (err) {
+    return { shared: false, error: err instanceof Error ? err.message : 'Share failed' };
+  }
+}
+
+export function onAndroidIncomingUrl(listener: (url: string) => void): () => void {
+  if (!isAndroidApkRuntime()) return () => {};
+  let handle: PluginListenerHandle | null = null;
+  let cancelled = false;
+  const globalWindow = window as typeof window & {
+    __melodicHandleIncomingUrl?: (url: string) => void;
+  };
+  const prevHandler = globalWindow.__melodicHandleIncomingUrl;
+  globalWindow.__melodicHandleIncomingUrl = (rawUrl: string) => {
+    const cleaned = String(rawUrl || '').trim();
+    if (!cancelled && cleaned) listener(cleaned);
+    if (prevHandler) prevHandler(rawUrl);
+  };
+  try {
+    void MelodicAudio.addListener('incomingUrl', (ev) => {
+      const cleaned = String(ev?.url || '').trim();
+      if (!cancelled && cleaned) listener(cleaned);
+    })
+      .then((h) => {
+        if (cancelled) {
+          void h.remove();
+        } else {
+          handle = h;
+        }
+      })
+      .catch(() => {});
+  } catch {
+    // Ignore on web
+  }
+  return () => {
+    cancelled = true;
+    if (globalWindow.__melodicHandleIncomingUrl !== prevHandler) {
+      globalWindow.__melodicHandleIncomingUrl = prevHandler;
+    }
+    if (handle) {
+      void handle.remove().catch(() => {});
+      handle = null;
+    }
+  };
 }
 
 export function onNativeMediaAction(listener: (event: NativeMediaActionEvent) => void): () => void {
@@ -1025,6 +1138,34 @@ export function initAndroidBridge(): void {
     }
 
     const nativeResp = await callNativeApiFallback(apiPath, init);
+    if (nativeResp && nativeResp.status !== 404 && nativeResp.status < 500) {
+      return nativeResp;
+    }
+
+    if (Date.now() >= remoteApiBackoffUntil) {
+      const targetUrl = `${getAndroidApiOrigin()}${apiPath}`;
+      const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      const timer = controller ? window.setTimeout(() => controller.abort(), 8000) : null;
+      try {
+        const mergedSignal = init?.signal || controller?.signal;
+        const remoteResp = await nativeFetch(targetUrl, {
+          ...(init || {}),
+          signal: mergedSignal,
+        });
+        const contentType = remoteResp.headers.get('content-type') || '';
+        if (remoteResp.ok && contentType.toLowerCase().includes('application/json')) {
+          return remoteResp;
+        }
+      } catch {
+        if (init?.signal?.aborted) {
+          throw new DOMException('Aborted', 'AbortError');
+        }
+        remoteApiBackoffUntil = Date.now() + 15_000;
+      } finally {
+        if (timer) window.clearTimeout(timer);
+      }
+    }
+
     if (nativeResp) return nativeResp;
 
     return new Response(JSON.stringify({ tracks: [], url: null, cover: null }), {

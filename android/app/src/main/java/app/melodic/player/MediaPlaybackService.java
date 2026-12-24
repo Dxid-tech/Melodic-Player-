@@ -18,6 +18,8 @@ import android.media.AudioManager;
 import android.media.MediaMetadata;
 import android.media.MediaPlayer;
 import android.media.PlaybackParams;
+import android.media.audiofx.Equalizer;
+import android.media.audiofx.LoudnessEnhancer;
 import android.media.session.MediaSession;
 import android.media.session.PlaybackState;
 import android.net.Uri;
@@ -49,6 +51,7 @@ public class MediaPlaybackService extends Service {
     public static final String ACTION_START_NATIVE_BG = "app.melodic.player.action.START_NATIVE_BG";
     public static final String ACTION_STOP_NATIVE_BG = "app.melodic.player.action.STOP_NATIVE_BG";
     public static final String ACTION_AUTO_HANDOFF = "app.melodic.player.action.AUTO_HANDOFF";
+    public static final String ACTION_UPDATE_EQ = "app.melodic.player.action.UPDATE_EQ";
 
     public static final String EXTRA_TITLE = "title";
     public static final String EXTRA_ARTIST = "artist";
@@ -62,6 +65,9 @@ public class MediaPlaybackService extends Service {
     public static final String EXTRA_MEDIA_STORE_ID = "mediaStoreId";
     public static final String EXTRA_VOLUME = "volume";
     public static final String EXTRA_PLAYBACK_RATE = "playbackRate";
+    public static final String EXTRA_EQ_ENABLED = "eqEnabled";
+    public static final String EXTRA_EQ_PREAMP = "eqPreamp";
+    public static final String EXTRA_EQ_GAINS = "eqGains";
 
     private static final String CHANNEL_ID = "melodic_playback_v1";
     private static final int NOTIFICATION_ID = 7401;
@@ -93,6 +99,18 @@ public class MediaPlaybackService extends Service {
     public static volatile long cachedPositionMs = 0L;
     public static volatile long cachedPositionAtElapsed = 0L;
     public static volatile long cachedDurationMs = 0L;
+
+    // Cached 32-band EQ state for native MediaPlayer background sessions
+    public static volatile boolean cachedEqEnabled = true;
+    public static volatile float cachedEqPreampDb = 0.0f;
+    public static volatile float[] cachedEqGains = new float[32];
+
+    private static final double[] EQ_32_FREQS = new double[] {
+        20, 25, 31.5, 40, 50, 63, 80, 100,
+        125, 160, 200, 250, 315, 400, 500, 630,
+        800, 1000, 1250, 1600, 2000, 2500, 3150, 4000,
+        5000, 6300, 8000, 10000, 12500, 16000, 18000, 20000
+    };
 
     private static volatile MediaPlaybackService runningInstance;
 
@@ -142,6 +160,8 @@ public class MediaPlaybackService extends Service {
     private WifiManager.WifiLock wifiLock;
     private ExecutorService artExecutor;
     private MediaPlayer nativePlayer;
+    private Equalizer nativeEqualizer;
+    private LoudnessEnhancer nativeLoudnessEnhancer;
     private long pendingSeekMs = 0L;
     private float pendingVolume = 0.9f;
     private float pendingRate = 1.0f;
@@ -329,6 +349,7 @@ public class MediaPlaybackService extends Service {
                 return START_STICKY;
             }
             applyMetadataExtras(intent);
+            applyEqExtras(intent);
             String url = intent.hasExtra(EXTRA_URL) ? safeStr(intent.getStringExtra(EXTRA_URL)) : cachedSourceUrl;
             long mediaStoreId = intent.hasExtra(EXTRA_MEDIA_STORE_ID)
                 ? intent.getLongExtra(EXTRA_MEDIA_STORE_ID, -1L)
@@ -372,6 +393,12 @@ public class MediaPlaybackService extends Service {
             }
 
             startNativePlayback(url, mediaStoreId, posMs, vol, rate);
+            return START_STICKY;
+        }
+
+        if (ACTION_UPDATE_EQ.equals(action)) {
+            applyEqExtras(intent);
+            applyNativeEqualizerSettings();
             return START_STICKY;
         }
 
@@ -624,6 +651,8 @@ public class MediaPlaybackService extends Service {
                 try {
                     player.setVolume(pendingVolume, pendingVolume);
                 } catch (Exception ignored) {}
+                setupNativeEqualizer(player);
+                applyNativeEqualizerSettings();
 
                 if (!userPaused) {
                     try {
@@ -861,6 +890,7 @@ public class MediaPlaybackService extends Service {
             nativePlayerPausedByFocus = false;
         }
         abandonNativeAudioFocus();
+        releaseNativeEqualizer();
         if (mp != null) {
             try {
                 mp.setOnPreparedListener(null);
@@ -875,6 +905,120 @@ public class MediaPlaybackService extends Service {
                 mp.release();
             } catch (Exception ignored) {}
         }
+    }
+
+    private void applyEqExtras(Intent intent) {
+        if (intent.hasExtra(EXTRA_EQ_ENABLED)) {
+            cachedEqEnabled = intent.getBooleanExtra(EXTRA_EQ_ENABLED, cachedEqEnabled);
+        }
+        if (intent.hasExtra(EXTRA_EQ_PREAMP)) {
+            cachedEqPreampDb = clampFloat(intent.getFloatExtra(EXTRA_EQ_PREAMP, cachedEqPreampDb), -12f, 12f);
+        }
+        if (intent.hasExtra(EXTRA_EQ_GAINS)) {
+            float[] incoming = intent.getFloatArrayExtra(EXTRA_EQ_GAINS);
+            if (incoming != null && incoming.length == 32) {
+                float[] copy = new float[32];
+                for (int i = 0; i < 32; i++) {
+                    copy[i] = clampFloat(incoming[i], -12f, 12f);
+                }
+                cachedEqGains = copy;
+            }
+        }
+    }
+
+    private void setupNativeEqualizer(MediaPlayer mp) {
+        releaseNativeEqualizer();
+        if (mp == null) return;
+        int sessionId;
+        try {
+            sessionId = mp.getAudioSessionId();
+        } catch (Throwable t) {
+            return;
+        }
+        if (sessionId <= 0) return;
+        try {
+            nativeEqualizer = new Equalizer(0, sessionId);
+        } catch (Throwable ignored) {
+            nativeEqualizer = null;
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.KITKAT) {
+            try {
+                nativeLoudnessEnhancer = new LoudnessEnhancer(sessionId);
+            } catch (Throwable ignored) {
+                nativeLoudnessEnhancer = null;
+            }
+        }
+    }
+
+    private void applyNativeEqualizerSettings() {
+        boolean eqOn = cachedEqEnabled;
+        float preampDb = eqOn ? cachedEqPreampDb : 0f;
+        float[] gains = cachedEqGains;
+
+        if (nativeEqualizer != null) {
+            try {
+                short numBands = nativeEqualizer.getNumberOfBands();
+                short[] range = nativeEqualizer.getBandLevelRange();
+                short minMb = range != null && range.length >= 2 ? range[0] : (short) -1500;
+                short maxMb = range != null && range.length >= 2 ? range[1] : (short) 1500;
+                float negPreampOffset = preampDb < 0f ? preampDb : 0f;
+
+                for (short b = 0; b < numBands; b++) {
+                    double centerHz = Math.max(20.0, nativeEqualizer.getCenterFreq(b) / 1000.0);
+                    double interpDb = eqOn ? interpolate32BandGain(gains, centerHz) + negPreampOffset : 0.0;
+                    int mb = (int) Math.round(interpDb * 100.0);
+                    short clampedMb = (short) Math.max(minMb, Math.min(maxMb, mb));
+                    nativeEqualizer.setBandLevel(b, clampedMb);
+                }
+                nativeEqualizer.setEnabled(eqOn);
+            } catch (Throwable ignored) {}
+        }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.KITKAT && nativeLoudnessEnhancer != null) {
+            try {
+                if (eqOn && preampDb > 0.05f) {
+                    nativeLoudnessEnhancer.setTargetGain(Math.round(preampDb * 100f));
+                    nativeLoudnessEnhancer.setEnabled(true);
+                } else {
+                    nativeLoudnessEnhancer.setTargetGain(0);
+                    nativeLoudnessEnhancer.setEnabled(false);
+                }
+            } catch (Throwable ignored) {}
+        }
+    }
+
+    private void releaseNativeEqualizer() {
+        if (nativeEqualizer != null) {
+            try {
+                nativeEqualizer.release();
+            } catch (Throwable ignored) {}
+            nativeEqualizer = null;
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.KITKAT && nativeLoudnessEnhancer != null) {
+            try {
+                nativeLoudnessEnhancer.release();
+            } catch (Throwable ignored) {}
+            nativeLoudnessEnhancer = null;
+        }
+    }
+
+    private static double interpolate32BandGain(float[] gains, double targetHz) {
+        if (gains == null || gains.length != EQ_32_FREQS.length) return 0.0;
+        if (targetHz <= EQ_32_FREQS[0]) return gains[0];
+        int last = EQ_32_FREQS.length - 1;
+        if (targetHz >= EQ_32_FREQS[last]) return gains[last];
+        double logTarget = Math.log10(targetHz);
+        for (int i = 0; i < last; i++) {
+            double f0 = EQ_32_FREQS[i];
+            double f1 = EQ_32_FREQS[i + 1];
+            if (targetHz >= f0 && targetHz <= f1) {
+                double l0 = Math.log10(f0);
+                double l1 = Math.log10(f1);
+                double frac = l1 > l0 ? (logTarget - l0) / (l1 - l0) : 0.0;
+                return gains[i] + (gains[i + 1] - gains[i]) * frac;
+            }
+        }
+        return 0.0;
     }
 
     private void scheduleServiceKeepAlive() {

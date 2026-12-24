@@ -29,6 +29,7 @@ export interface YtmCredential {
   accountName?: string;
   accountEmail?: string;
   accountHandle?: string;
+  channelId?: string;
 }
 
 export interface YtmSessionEntry {
@@ -36,6 +37,7 @@ export interface YtmSessionEntry {
   accountName?: string;
   accountEmail?: string;
   accountHandle?: string;
+  channelId?: string;
   avatarUrl?: string;
   gmailEmail?: string;
   updatedAt: number;
@@ -522,11 +524,13 @@ export function extractYtmAccountInfo(data: unknown): {
   accountName?: string;
   accountEmail?: string;
   accountHandle?: string;
+  channelId?: string;
   avatarUrl?: string;
 } {
   let accountName: string | undefined;
   let accountEmail: string | undefined;
   let accountHandle: string | undefined;
+  let channelId: string | undefined;
   let avatarUrl: string | undefined;
 
   const readText = (node: unknown): string => {
@@ -544,6 +548,10 @@ export function extractYtmAccountInfo(data: unknown): {
       return;
     }
     const obj = node as Record<string, unknown>;
+    const be = obj.browseEndpoint as { browseId?: string } | undefined;
+    if (!channelId && be?.browseId && /^UC[A-Za-z0-9_-]{18,32}$/.test(be.browseId)) {
+      channelId = be.browseId;
+    }
     const hdr = obj.activeAccountHeaderRenderer as Record<string, unknown> | undefined;
     if (hdr) {
       accountName = accountName || readText(hdr.accountName) || undefined;
@@ -554,7 +562,6 @@ export function extractYtmAccountInfo(data: unknown): {
         const last = thumbs[thumbs.length - 1]?.url;
         if (last && /^https:\/\//i.test(last)) avatarUrl = last;
       }
-      return;
     }
     for (const k of Object.keys(obj)) {
       walk(obj[k]);
@@ -562,7 +569,7 @@ export function extractYtmAccountInfo(data: unknown): {
   };
 
   walk(data);
-  return { accountName, accountEmail, accountHandle, avatarUrl };
+  return { accountName, accountEmail, accountHandle, channelId, avatarUrl };
 }
 
 export function saveYtmSession(
@@ -610,6 +617,7 @@ export function getSafeYtmStatus(session: YtmSessionEntry | null) {
       accountName: null as string | null,
       accountEmail: null as string | null,
       accountHandle: null as string | null,
+      channelId: null as string | null,
       avatarUrl: null as string | null,
       hasVisitorData: false,
       hasDataSyncId: false,
@@ -622,6 +630,7 @@ export function getSafeYtmStatus(session: YtmSessionEntry | null) {
     accountName: session.accountName || null,
     accountEmail: session.accountEmail || session.gmailEmail || null,
     accountHandle: session.accountHandle || null,
+    channelId: session.channelId || session.credential.channelId || null,
     avatarUrl: session.avatarUrl || null,
     hasVisitorData: Boolean(session.credential.visitorData),
     hasDataSyncId: Boolean(session.credential.dataSyncId),
@@ -630,8 +639,7 @@ export function getSafeYtmStatus(session: YtmSessionEntry | null) {
 }
 
 /**
- * Verifies same-origin for cookie-authenticated mutating routes.
- * Matches Origin against X-Forwarded-Host / Host / APP_URL, or requires X-Requested-With when Origin is absent.
+ * Verifies same-origin or Capacitor APK origin for cookie/token-authenticated mutating routes.
  */
 export function isAllowedYtmRequestOrigin(req: Request): boolean {
   const origin = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : '';
@@ -640,6 +648,15 @@ export function isAllowedYtmRequestOrigin(req: Request): boolean {
   }
   try {
     const parsedOrigin = new URL(origin);
+    if (
+      parsedOrigin.origin === 'https://localhost' ||
+      parsedOrigin.origin === 'http://localhost' ||
+      parsedOrigin.origin === 'capacitor://localhost' ||
+      parsedOrigin.origin === 'http://127.0.0.1' ||
+      parsedOrigin.origin === 'https://127.0.0.1'
+    ) {
+      return true;
+    }
     const originHost = parsedOrigin.host.toLowerCase();
     const fwdHost = String(req.headers['x-forwarded-host'] || '').split(',')[0].trim().toLowerCase();
     const host = String(req.headers.host || '').trim().toLowerCase();

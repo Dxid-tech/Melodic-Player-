@@ -3,6 +3,7 @@ package app.melodic.player;
 import android.content.Intent;
 import android.graphics.Color;
 import android.media.AudioManager;
+import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
@@ -20,6 +21,10 @@ import androidx.core.view.WindowCompat;
 import androidx.core.view.WindowInsetsCompat;
 import androidx.core.view.WindowInsetsControllerCompat;
 import com.getcapacitor.BridgeActivity;
+import java.util.Locale;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+import org.json.JSONObject;
 
 public class MainActivity extends BridgeActivity {
     private final Handler keepAliveHandler = new Handler(Looper.getMainLooper());
@@ -121,6 +126,8 @@ public class MainActivity extends BridgeActivity {
                 setEnabled(true);
             }
         });
+
+        handleIncomingIntent(getIntent());
     }
 
     @Override
@@ -198,6 +205,75 @@ public class MainActivity extends BridgeActivity {
         super.onNewIntent(intent);
         setIntent(intent);
         MelodicAudioPlugin.emitAppResume();
+        handleIncomingIntent(intent);
+    }
+
+    private void handleIncomingIntent(Intent intent) {
+        if (intent == null) return;
+        String candidate = extractIncomingMediaUrl(intent);
+        if (candidate == null || candidate.isEmpty()) return;
+        MelodicAudioPlugin.setPendingLaunchUrl(candidate);
+        MelodicAudioPlugin.emitIncomingUrl(candidate);
+        if (this.bridge != null && this.bridge.getWebView() != null) {
+            final WebView webView = this.bridge.getWebView();
+            final String safeJsArg = JSONObject.quote(candidate);
+            webView.post(() -> {
+                try {
+                    String js = "try{if(window.__melodicHandleIncomingUrl){window.__melodicHandleIncomingUrl("
+                            + safeJsArg
+                            + ");}}catch(_){}";
+                    webView.evaluateJavascript(js, null);
+                } catch (Exception ignored) {}
+            });
+        }
+    }
+
+    private static String extractIncomingMediaUrl(Intent intent) {
+        if (intent == null) return null;
+        String action = intent.getAction();
+        String raw = null;
+        if (Intent.ACTION_VIEW.equals(action) && intent.getDataString() != null) {
+            raw = intent.getDataString().trim();
+        } else if (Intent.ACTION_SEND.equals(action)) {
+            String shared = intent.getStringExtra(Intent.EXTRA_TEXT);
+            if (shared != null) {
+                Matcher m = Pattern.compile("https?://[^\\s<>\"']+", Pattern.CASE_INSENSITIVE).matcher(shared);
+                if (m.find()) {
+                    raw = m.group().trim();
+                } else if (shared.trim().toLowerCase(Locale.ROOT).startsWith("melodic://")) {
+                    raw = shared.trim();
+                }
+            }
+        }
+        if (raw == null || raw.isEmpty() || raw.length() > 2048) return null;
+        if ("app.melodic.player://oauth-done".equalsIgnoreCase(raw) || raw.toLowerCase(Locale.ROOT).startsWith("app.melodic.player://oauth-done")) {
+            return null;
+        }
+        try {
+            Uri uri = Uri.parse(raw);
+            String scheme = uri.getScheme() != null ? uri.getScheme().toLowerCase(Locale.ROOT) : "";
+            if ("melodic".equals(scheme)) {
+                return raw;
+            }
+            if ("http".equals(scheme) || "https".equals(scheme)) {
+                String host = uri.getHost() != null ? uri.getHost().toLowerCase(Locale.ROOT) : "";
+                if (
+                    host.equals("music.youtube.com") ||
+                    host.equals("www.youtube.com") ||
+                    host.equals("youtube.com") ||
+                    host.equals("m.youtube.com") ||
+                    host.equals("youtu.be") ||
+                    host.equals("open.spotify.com") ||
+                    host.equals("soundcloud.com") ||
+                    host.endsWith(".soundcloud.com")
+                ) {
+                    return raw;
+                }
+            }
+        } catch (Exception ignored) {
+            return null;
+        }
+        return null;
     }
 
     private void injectSafeAreaInsetsToWebView() {

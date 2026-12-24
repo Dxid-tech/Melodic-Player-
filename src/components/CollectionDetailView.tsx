@@ -10,7 +10,6 @@ import {
   Download,
   FileText,
   Folder,
-  Heart,
   ImagePlus,
   ListEnd,
   ListPlus,
@@ -30,6 +29,7 @@ import {
   X,
 } from 'lucide-react';
 import { CoverArt } from './CoverArt';
+import { LikeStarsIcon } from './LikeStarsIcon';
 import { StationStarsIcon } from './StationStarsIcon';
 import { formatTime, upgradeCoverUrl } from '../lib/importers';
 import { safeApiFetchJson, searchMusicDirectClient } from '../lib/directResolver';
@@ -996,7 +996,7 @@ export const CollectionDetailView: React.FC<CollectionDetailViewProps> = ({
                 className="w-full h-full object-cover"
               />
             ) : target.kind === 'favorites' ? (
-              <Heart className="w-14 h-14 text-rose-400" />
+              <LikeStarsIcon className="w-14 h-14 text-amber-300" filled />
             ) : target.kind === 'downloads' ? (
               <Download className="w-14 h-14 text-amber-400" />
             ) : target.kind === 'folder' ? (
@@ -1114,10 +1114,9 @@ export const CollectionDetailView: React.FC<CollectionDetailViewProps> = ({
                     aria-label={translate(lang, 'favorites')}
                     title={translate(lang, 'favorites')}
                   >
-                    <Heart
-                      className={`w-4.5 h-4.5 ${
-                        resolved.tracks[0] && likedTrackIds.has(resolved.tracks[0].id) ? 'fill-current' : ''
-                      }`}
+                    <LikeStarsIcon
+                      className="w-4.5 h-4.5"
+                      filled={Boolean(resolved.tracks[0] && likedTrackIds.has(resolved.tracks[0].id))}
                       style={
                         resolved.tracks[0] && likedTrackIds.has(resolved.tracks[0].id)
                           ? { color: accentColor }
@@ -1474,11 +1473,12 @@ export const CollectionDetailView: React.FC<CollectionDetailViewProps> = ({
                         onToggleLike(track);
                       }}
                       className={`min-w-[36px] min-h-[36px] rounded-full flex items-center justify-center transition-colors shrink-0 ${
-                        liked ? 'text-rose-400' : 'text-zinc-500 hover:text-white'
+                        liked ? '' : 'text-zinc-500 hover:text-white'
                       }`}
+                      style={liked ? { color: accentColor } : undefined}
                       aria-label={translate(lang, 'favorites')}
                     >
-                      <Heart className={`w-4 h-4 ${liked ? 'fill-current' : ''}`} />
+                      <LikeStarsIcon className="w-4 h-4" filled={liked} />
                     </button>
 
                     {target.kind === 'playlist' && activePlaylist ? (

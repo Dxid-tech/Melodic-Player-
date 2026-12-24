@@ -8,7 +8,6 @@ import {
   Disc3,
   Download,
   FolderSync,
-  Heart,
   Layers,
   ListEnd,
   ListMusic,
@@ -29,7 +28,9 @@ import {
   X,
 } from 'lucide-react';
 import { CoverArt } from './components/CoverArt';
+import { LikeStarsIcon } from './components/LikeStarsIcon';
 import { ShareTrackModal } from './components/ShareTrackModal';
+import { SlidingArtistText } from './components/SlidingArtistText';
 import { YouTubeChannelModal } from './components/YouTubeChannelModal';
 import { isYouTubeChannelId, parseYouTubeChannelQuery } from './lib/youtubeChannels';
 import { syncStreamingPlugin } from './lib/streamingPlugins';
@@ -73,12 +74,14 @@ import { extractAudioMetadata, fileToCoverDataUrl, parseTrackFromFilename } from
 import { extractZipMediaEntries, isZipFileCandidate } from './lib/zipImporter';
 import {
   checkAndroidAudioPermission,
+  consumeAndroidLaunchUrl,
   ensureLocalProxyOrigin,
   fetchAndroidLocalLyrics,
   fetchAndroidLocalMeta,
   fetchAndroidSafLyrics,
   fetchAndroidSafMeta,
   isAndroidApkRuntime,
+  onAndroidIncomingUrl,
   openYouTubeVideo,
   scanAndroidDeviceAudio,
 } from './lib/androidBridge';
@@ -304,7 +307,7 @@ function isAudioFileCandidate(file: File): boolean {
 function isImageFileCandidate(file: File): boolean {
   const mime = String(file.type || '').toLowerCase();
   if (mime.startsWith('image/')) return true;
-  return /\.(jpg|jpeg|png|webp|gif|bmp)$/i.test(file.name);
+  return /\.(jpe?g|jfif|png|webp|gif|bmp|avif|svg|ico|tiff?)$/i.test(file.name);
 }
 
 function isLyricsFileCandidate(file: File): boolean {
@@ -758,9 +761,29 @@ export default function App() {
     ]).then(([tracks, artists, savedCustomCovers, savedDiscover]) => {
       if (!active) return;
       if (tracks?.length) {
+        const dbById = new Map(tracks.map((t) => [t.id, t]));
         setImportedTracks((prev) => {
-          const ids = new Set(prev.map((t) => t.id));
-          return [...prev, ...tracks.filter((t) => !ids.has(t.id))];
+          const seen = new Set<string>();
+          const mergedPrev = prev.map((tr) => {
+            seen.add(tr.id);
+            const dbMatch = dbById.get(tr.id);
+            if (!dbMatch) return tr;
+            const trHasRealCover = Boolean(tr.cover && !isGenericFallbackCover(tr.cover));
+            const dbHasRealCover = Boolean(dbMatch.cover && !isGenericFallbackCover(dbMatch.cover));
+            return {
+              ...dbMatch,
+              ...tr,
+              cover: trHasRealCover ? tr.cover : dbHasRealCover ? dbMatch.cover : tr.cover || dbMatch.cover,
+              folder: tr.folder || dbMatch.folder,
+              relativePath: tr.relativePath || dbMatch.relativePath,
+              album: tr.album || dbMatch.album,
+              artist: tr.artist || dbMatch.artist,
+              lyrics: tr.lyrics || dbMatch.lyrics,
+              duration: tr.duration || dbMatch.duration || 0,
+              codec: tr.codec || dbMatch.codec,
+            };
+          });
+          return [...mergedPrev, ...tracks.filter((t) => !seen.has(t.id))];
         });
       }
       if (artists?.length) {
@@ -820,10 +843,36 @@ export default function App() {
   // YouTube Music library sync (InnerTune server session, Gmail OAuth token, or legacy cookie)
   useEffect(() => {
     const applySnapshot = (lib: YtmLibrarySnapshot) => {
-      if (lib.artists.length || lib.playlists.length) {
+      const myChanItem: RemoteCollection | null = lib.myChannel
+        ? {
+            kind: 'channel',
+            id: lib.myChannel.id,
+            title: lib.myChannel.title,
+            subtitle: lib.myChannel.subtitle || 'Mi canal de YouTube Music',
+            cover: lib.myChannel.cover,
+          }
+        : null;
+      const incomingCollections: RemoteCollection[] = [
+        ...(myChanItem ? [myChanItem] : []),
+        ...lib.artists,
+        ...lib.playlists,
+      ];
+      if (incomingCollections.length) {
         setSubscriptions((prev) => {
-          const known = new Set(prev.map((c) => c.id));
-          const next = [...prev, ...[...lib.artists, ...lib.playlists].filter((c) => !known.has(c.id))];
+          const map = new Map<string, RemoteCollection>();
+          prev.forEach((c) => {
+            if (c?.id) map.set(c.id, c);
+          });
+          incomingCollections.forEach((c) => {
+            if (!c?.id) return;
+            const prevItem = map.get(c.id);
+            if (!prevItem || (myChanItem && c.id === myChanItem.id)) {
+              map.set(c.id, { ...(prevItem || {}), ...c });
+            }
+          });
+          const next = myChanItem
+            ? [map.get(myChanItem.id)!, ...Array.from(map.values()).filter((c) => c.id !== myChanItem.id)]
+            : Array.from(map.values());
           try {
             localStorage.setItem('melodic_subscriptions', JSON.stringify(next));
           } catch {
@@ -882,6 +931,21 @@ export default function App() {
       try {
         if (session.connected) {
           lib = await syncYtmLibraryFromSession('all');
+          const hasData = Boolean(
+            lib.playlists.length || lib.artists.length || lib.songs.length || lib.myChannel
+          );
+          const hasAuthErr = lib.errors.some((e) => /401|403|expirad|expired|sesi/i.test(e));
+          if ((!hasData || hasAuthErr) && ytToken) {
+            const fallbackLib = await syncYtmWithGoogleToken(ytToken);
+            if (
+              fallbackLib.playlists.length ||
+              fallbackLib.artists.length ||
+              fallbackLib.songs.length ||
+              fallbackLib.myChannel
+            ) {
+              lib = fallbackLib;
+            }
+          }
         } else if (ytToken) {
           lib = await syncYtmWithGoogleToken(ytToken);
         } else {
@@ -892,8 +956,8 @@ export default function App() {
       }
       applySnapshot(lib);
       const summary = es
-        ? `${lib.artists.length} artistas, ${lib.playlists.length} playlists, ${lib.songs.length} me gusta`
-        : `${lib.artists.length} artists, ${lib.playlists.length} playlists, ${lib.songs.length} liked songs`;
+        ? `${lib.artists.length} canales, ${lib.playlists.length} playlists, ${lib.songs.length} me gusta`
+        : `${lib.artists.length} channels, ${lib.playlists.length} playlists, ${lib.songs.length} liked songs`;
       report(
         lib.errors.length
           ? `${summary} · ${lib.errors.join(' | ')}`
@@ -905,11 +969,29 @@ export default function App() {
       const detail = (e as CustomEvent<YtmLibrarySnapshot>).detail;
       if (detail) applySnapshot(detail);
     };
+    const onOpenChannel = (e: Event) => {
+      const detail = (e as CustomEvent<YouTubeChannelSummary | string>).detail;
+      if (!detail) return;
+      if (typeof detail === 'string') {
+        const ref = detail.trim();
+        if (!ref) return;
+        setOpenYtChannel({
+          id: ref,
+          title: ref.startsWith('@') ? ref : 'YouTube Music',
+          cover: '',
+          subtitle: 'Cargando canal…',
+        });
+      } else {
+        setOpenYtChannel(detail);
+      }
+    };
     window.addEventListener('melodic-ytm-sync-request', handler);
     window.addEventListener('melodic-ytm-library-data', onData);
+    window.addEventListener('melodic-open-yt-channel', onOpenChannel);
     return () => {
       window.removeEventListener('melodic-ytm-sync-request', handler);
       window.removeEventListener('melodic-ytm-library-data', onData);
+      window.removeEventListener('melodic-open-yt-channel', onOpenChannel);
     };
   }, [lang, showToast]);
 
@@ -1008,15 +1090,19 @@ export default function App() {
             (tr.fileName ? byFile.get(tr.fileName.toLowerCase()) : undefined) ||
             (tr.title ? byTitle.get(normalizeAudioMatchText(tr.title)) : undefined);
           if (match) {
+            const trHasRealCover = Boolean(tr.cover && !isGenericFallbackCover(tr.cover));
+            const matchHasRealCover = Boolean(match.cover && !isGenericFallbackCover(match.cover));
             return {
               ...tr,
-              src: match.src,
+              src: match.src || tr.src,
               storageUri: match.storageUri || tr.storageUri,
-              cover: tr.cover && !tr.cover.startsWith('data:image/svg') ? tr.cover : match.cover || tr.cover,
+              cover: trHasRealCover ? tr.cover : matchHasRealCover ? match.cover : tr.cover,
               duration: tr.duration || match.duration || 0,
               codec: tr.codec || match.codec,
               fileName: tr.fileName || match.fileName,
               fileSize: tr.fileSize || match.fileSize,
+              folder: tr.folder || match.folder,
+              relativePath: tr.relativePath || match.relativePath,
             };
           }
           return tr;
@@ -2528,6 +2614,7 @@ export default function App() {
   // Live Remote Search (debounced via server /api/search with AbortController + stale guard)
   useEffect(() => {
     const q = String(searchQuery || '').trim();
+    const wantsYtCapsule = searchChip === 'channels';
     const searchable =
       platform === 'youtube' ||
       platform === 'all' ||
@@ -2538,7 +2625,7 @@ export default function App() {
 
     const reqSeq = ++searchRequestSeqRef.current;
 
-    if (!q || !searchable) {
+    if (!q || (!searchable && !wantsYtCapsule)) {
       setRemoteSearchTracks([]);
       setIsSearching(false);
       return;
@@ -2546,10 +2633,11 @@ export default function App() {
 
     setIsSearching(true);
     const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const searchTargetPlatform = !searchable && wantsYtCapsule ? 'youtube' : platform;
 
     const sanitizeSearchTracks = (raw: Track[] | undefined): Track[] => {
       if (!Array.isArray(raw)) return [];
-      const fallbackLabel = platform === 'soundcloud' ? 'SoundCloud' : 'YouTube Music';
+      const fallbackLabel = searchTargetPlatform === 'soundcloud' ? 'SoundCloud' : 'YouTube Music';
       return raw
         .filter((t): t is Track => Boolean(t && (t.id || t.youtubeId || t.src) && !t.codec?.toLowerCase().includes('preview')))
         .map((t, idx) => ({
@@ -2558,7 +2646,7 @@ export default function App() {
           title: String(t.title || 'Track'),
           artist: String(t.artist || fallbackLabel),
           album: String(t.album || fallbackLabel),
-          platform: t.platform || (platform === 'soundcloud' ? 'soundcloud' : 'youtube'),
+          platform: t.platform || (searchTargetPlatform === 'soundcloud' ? 'soundcloud' : 'youtube'),
           duration: Number(t.duration) || 0,
           src: String(t.src || t.youtubeId || ''),
         }));
@@ -2567,20 +2655,19 @@ export default function App() {
     const timer = window.setTimeout(async () => {
       try {
         const apiData = await safeApiFetchJson<{ tracks?: Track[] }>(
-          `/api/search?q=${encodeURIComponent(q)}&platform=${encodeURIComponent(platform)}`,
+          `/api/search?q=${encodeURIComponent(q)}&platform=${encodeURIComponent(searchTargetPlatform)}`,
           {
             signal: controller?.signal,
-            timeoutMs: platform === 'soundcloud' ? 5000 : 2600,
+            timeoutMs: searchTargetPlatform === 'soundcloud' ? 6000 : 8000,
           }
         );
         if (reqSeq !== searchRequestSeqRef.current) return;
         let foundTracks = apiData?.tracks || [];
-        if (!foundTracks.length && platform !== 'youtube') {
+        if (!foundTracks.length) {
           foundTracks = await searchMusicDirectClient(q, 24, controller?.signal);
           if (reqSeq !== searchRequestSeqRef.current) return;
         }
         setRemoteSearchTracks(sanitizeSearchTracks(foundTracks));
-
       } catch {
         // Ignore aborted or failed remote search; keep local matches clean
       } finally {
@@ -2594,7 +2681,7 @@ export default function App() {
       window.clearTimeout(timer);
       controller?.abort();
     };
-  }, [searchQuery, platform, searchRefreshTick]);
+  }, [searchQuery, platform, searchChip, searchRefreshTick]);
 
   // Last.fm: now playing on track change, scrobble after 50% (or 4 min) of a 30s+ track
   const scrobbleStateRef = useRef<{ id: string; startedAt: number; done: boolean } | null>(null);
@@ -2618,21 +2705,22 @@ export default function App() {
     }
   }, [currentTime, duration, currentTrack]);
 
-  // Playlists / artists from YouTube Music for the matching search chips
+  // Playlists / artists / YouTube Music capsule collections
   useEffect(() => {
     const q = String(searchQuery || '').trim();
-    if (!q || (searchChip !== 'playlists' && searchChip !== 'artists')) {
+    if (!q || (searchChip !== 'playlists' && searchChip !== 'artists' && searchChip !== 'channels')) {
       setRemoteCollections([]);
       return;
     }
     const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const colType = searchChip === 'channels' ? 'playlists' : searchChip;
     const timer = window.setTimeout(async () => {
       const data = await safeApiFetchJson<{ items?: RemoteCollection[] }>(
-        `/api/search-collections?q=${encodeURIComponent(q)}&type=${searchChip}`,
-        { signal: controller?.signal, timeoutMs: 6000 }
+        `/api/search-collections?q=${encodeURIComponent(q)}&type=${colType}`,
+        { signal: controller?.signal, timeoutMs: 8000 }
       );
       setRemoteCollections(Array.isArray(data?.items) ? data!.items! : []);
-    }, 350);
+    }, 300);
     return () => {
       window.clearTimeout(timer);
       controller?.abort();
@@ -2792,7 +2880,7 @@ export default function App() {
           ? {
               ...t,
               src: t.storageUri!,
-              cover: t.cover && t.cover.length > 40000 ? undefined : t.cover,
+              cover: t.cover && t.cover.length > 160000 ? undefined : t.cover,
             }
           : t
       );
@@ -3520,6 +3608,151 @@ export default function App() {
     [lang, allTracks, hiddenTrackIds, showToast, openCollectionDetail]
   );
 
+  // Incoming URL / Default App Link Handler (YouTube / YouTube Music / melodic://)
+  const lastHandledDeepLinkRef = useRef<{ url: string; at: number }>({ url: '', at: 0 });
+  const handleIncomingDeepLinkUrl = useCallback(
+    async (rawInput: string) => {
+      let raw = String(rawInput || '').trim();
+      if (!raw) return;
+
+      const now = Date.now();
+      if (lastHandledDeepLinkRef.current.url === raw && now - lastHandledDeepLinkRef.current.at < 2500) {
+        return;
+      }
+      lastHandledDeepLinkRef.current = { url: raw, at: now };
+
+      const es = resolveLanguage(lang) === 'es';
+
+      // Unwrap melodic://open?url=... or query wrappers
+      if (raw.startsWith('melodic://')) {
+        try {
+          const parsed = new URL(raw);
+          const embedded = parsed.searchParams.get('url') || parsed.searchParams.get('u');
+          if (embedded) {
+            raw = embedded.trim();
+          } else {
+            const vidParam = parsed.searchParams.get('v');
+            const listParam = parsed.searchParams.get('list');
+            if (vidParam) raw = `https://music.youtube.com/watch?v=${encodeURIComponent(vidParam)}`;
+            else if (listParam) raw = `https://music.youtube.com/playlist?list=${encodeURIComponent(listParam)}`;
+          }
+        } catch {
+          // Ignore malformed melodic URI
+        }
+      }
+
+      // Check channel link first (/@handle, /channel/UC..., /c/..., /user/...)
+      const channelRef = parseYouTubeChannelQuery(raw);
+      if (channelRef) {
+        handleOpenYouTubeChannel(channelRef);
+        showToast(es ? 'Abriendo canal en Melodic…' : 'Opening channel in Melodic…');
+        return;
+      }
+
+      let parsedUrl: URL | null = null;
+      try {
+        parsedUrl = new URL(raw);
+      } catch {
+        parsedUrl = null;
+      }
+
+      const ytId =
+        extractYouTubeId(raw) ||
+        (parsedUrl?.pathname.match(/^\/(?:shorts|live|embed)\/([A-Za-z0-9_-]{11})\b/)?.[1] ?? null);
+      const listId = parsedUrl?.searchParams.get('list')?.trim() || '';
+
+      if (ytId) {
+        showToast(es ? 'Abriendo canción de YouTube Music…' : 'Opening YouTube Music track…');
+        let resolved: Track | null = null;
+        const searchRes = await safeApiFetchJson<{ tracks?: Track[] }>(
+          `/api/search?q=${encodeURIComponent(ytId)}&platform=youtube`,
+          { timeoutMs: 8000 }
+        );
+        const candidates = searchRes?.tracks || [];
+        resolved = candidates.find((t) => (t.youtubeId || extractYouTubeId(t.src || '')) === ytId) || candidates[0] || null;
+        if (!resolved) {
+          const oembed = await fetchYtOEmbedClient(ytId);
+          resolved = {
+            id: `yt_${ytId}`,
+            youtubeId: ytId,
+            src: ytId,
+            title: oembed?.title || 'YouTube Music',
+            artist: oembed?.artist || 'YouTube Music',
+            album: 'YouTube Music',
+            cover: `https://i.ytimg.com/vi/${ytId}/hqdefault.jpg`,
+            platform: 'youtube',
+            duration: 0,
+          };
+        }
+        startPlaybackQueue([resolved], 0);
+        return;
+      }
+
+      if (listId) {
+        showToast(es ? 'Cargando playlist de YouTube Music…' : 'Loading YouTube Music playlist…');
+        const plData = await safeApiFetchJson<{ title?: string; tracks?: Track[] }>(
+          `/api/playlist?listId=${encodeURIComponent(listId)}`,
+          { timeoutMs: 15000 }
+        );
+        const tracks = (plData?.tracks || []).filter(
+          (t) => !isTrackHidden(t, hiddenTrackIds) && !isUnavailableTrack(t, unavailableVideoIdsRef.current)
+        );
+        if (tracks.length) {
+          openCollectionDetail({
+            kind: 'artist',
+            title: plData?.title || 'YouTube Music',
+            cover: tracks[0]?.cover,
+            tracks,
+          });
+          startPlaybackQueue(tracks, 0);
+        } else {
+          showToast(es ? 'No se pudo cargar esa playlist' : 'Could not load that playlist');
+        }
+      }
+    },
+    [lang, hiddenTrackIds, handleOpenYouTubeChannel, startPlaybackQueue, openCollectionDetail, showToast]
+  );
+
+  const handleIncomingDeepLinkUrlRef = useRef(handleIncomingDeepLinkUrl);
+  handleIncomingDeepLinkUrlRef.current = handleIncomingDeepLinkUrl;
+
+  useEffect(() => {
+    let active = true;
+    if (isAndroidApkRuntime()) {
+      void consumeAndroidLaunchUrl().then((initialUrl) => {
+        if (active && initialUrl) {
+          void handleIncomingDeepLinkUrlRef.current(initialUrl);
+        }
+      });
+    }
+    const offIncoming = onAndroidIncomingUrl((incomingUrl) => {
+      if (active && incomingUrl) {
+        void handleIncomingDeepLinkUrlRef.current(incomingUrl);
+      }
+    });
+    // Also support web ?url=... / ?v=... / ?list=... query params (ignoring OAuth params)
+    try {
+      const qs = new URLSearchParams(window.location.search);
+      if (!qs.has('code') && !qs.has('state') && !qs.has('access_token')) {
+        const qUrl = qs.get('url');
+        const qV = qs.get('v');
+        const qList = qs.get('list');
+        if (qUrl) {
+          void handleIncomingDeepLinkUrlRef.current(qUrl);
+        } else if (qV) {
+          void handleIncomingDeepLinkUrlRef.current(`https://music.youtube.com/watch?v=${encodeURIComponent(qV)}`);
+        } else if (qList) {
+          void handleIncomingDeepLinkUrlRef.current(`https://music.youtube.com/playlist?list=${encodeURIComponent(qList)}`);
+        }
+      }
+    } catch {
+      // Ignore invalid URL search
+    }
+    return () => {
+      active = false;
+      offIncoming();
+    };
+  }, []);
 
   const pushCollectionDetail = useCallback((target: CollectionDetailTarget) => {
     setDetailStack((prev) => [...prev, target]);
@@ -4418,11 +4651,23 @@ export default function App() {
             setYtmSession(ytmRes.status);
             ensureYtmAddonInstalled(ytmRes.status, acc.email);
             window.dispatchEvent(new CustomEvent('melodic-ytm-status-changed', { detail: ytmRes.status }));
+            if (ytmRes.status.myChannel) {
+              window.dispatchEvent(
+                new CustomEvent('melodic-ytm-library-data', {
+                  detail: { playlists: [], artists: [], songs: [], errors: [], myChannel: ytmRes.status.myChannel },
+                })
+              );
+            }
           })
           .catch(() => {});
         void syncYtmWithGoogleToken(accessToken)
           .then((snapshot) => {
-            if (snapshot.playlists.length || snapshot.artists.length || snapshot.songs.length) {
+            if (
+              snapshot.playlists.length ||
+              snapshot.artists.length ||
+              snapshot.songs.length ||
+              snapshot.myChannel
+            ) {
               window.dispatchEvent(new CustomEvent('melodic-ytm-library-data', { detail: snapshot }));
             }
           })
@@ -4827,15 +5072,46 @@ export default function App() {
 
     const getDirKey = (e: { file: File; relativePath?: string }) => {
       const rel =
-        e.relativePath ||
-        (e.file as File & { webkitRelativePath?: string }).webkitRelativePath ||
-        '';
+        (
+          e.relativePath ||
+          (e.file as File & { webkitRelativePath?: string }).webkitRelativePath ||
+          ''
+        )
+          .replace(/\\/g, '/')
+          .replace(/^\/+/, '');
       const idx = rel.lastIndexOf('/');
       return idx > 0 ? rel.slice(0, idx).toLowerCase() : '';
     };
+    const getAncestorDirs = (dir: string): string[] => {
+      const dirs: string[] = [];
+      let cur = dir;
+      while (cur) {
+        dirs.push(cur);
+        const idx = cur.lastIndexOf('/');
+        cur = idx > 0 ? cur.slice(0, idx) : '';
+      }
+      if (!dirs.includes('')) dirs.push('');
+      return dirs;
+    };
+    const stripTrackPrefix = (name: string): string =>
+      name.replace(/^\s*(?:\d{1,3}|[A-Za-z]?\d{1,2})\s*[-._)\]]+\s*/, '').trim();
     const normKey = normalizeAudioMatchText;
-    const isCoverNameRx =
-      /^(cover|folder|front|album|albumart|albumartsmall|artwork|portada|caratula|carátula|thumb|disc)$/i;
+    const exactCoverRx =
+      /^(cover|folder|front|album|albumart|albumartsmall|artwork|portada|caratula|carátula|jacket)$/i;
+    const secondaryCoverRx = /^(thumb|thumbnail|disc|cd|booklet|sleeve|inlay)$/i;
+    const containsCoverRx =
+      /(cover|folder|front|portada|caratula|carátula|albumart|artwork|jacket)/i;
+    const avoidCoverRx = /(back|rear|tray|matrix|obi|spine)/i;
+    const scoreCoverCandidate = (rawBase: string, normalized: string): number => {
+      if (exactCoverRx.test(rawBase) || exactCoverRx.test(normalized)) return 100;
+      if (containsCoverRx.test(rawBase) && !avoidCoverRx.test(rawBase)) return 85;
+      if (secondaryCoverRx.test(rawBase) || secondaryCoverRx.test(normalized)) return 70;
+      if (/\b(disc|cd|album|booklet|sleeve|inlay)\b/i.test(rawBase) && !avoidCoverRx.test(rawBase)) {
+        return 55;
+      }
+      if (avoidCoverRx.test(rawBase)) return 15;
+      return 10;
+    };
 
     const getLyricPriority = (name: string) => {
       const lower = name.toLowerCase();
@@ -4880,13 +5156,9 @@ export default function App() {
     const globalImageMap = new Map<string, string>();
     const dirImagesMap = new Map<string, Map<string, string>>();
     const dirCoverMap = new Map<string, string>();
-    const dirImageCount = new Map<string, number>();
+    const dirCoverScoreMap = new Map<string, number>();
     let globalFolderCover: string | undefined;
-
-    for (const imgEntry of imageEntries) {
-      const dir = getDirKey(imgEntry);
-      dirImageCount.set(dir, (dirImageCount.get(dir) || 0) + 1);
-    }
+    let globalFolderCoverScore = -1;
 
     for (const imgEntry of imageEntries) {
       try {
@@ -4894,27 +5166,56 @@ export default function App() {
         const dir = getDirKey(imgEntry);
         const rawBase = imgEntry.file.name.replace(/\.[^.]+$/, '').toLowerCase().trim();
         const normalized = normKey(rawBase);
+        const noTrackNorm = normKey(stripTrackPrefix(rawBase));
+        const folderNameKey = dir ? normKey(dir.split('/').pop() || '') : '';
 
         globalImageMap.set(rawBase, dataUrl);
         if (normalized) globalImageMap.set(normalized, dataUrl);
+        if (noTrackNorm) globalImageMap.set(noTrackNorm, dataUrl);
 
         if (!dirImagesMap.has(dir)) dirImagesMap.set(dir, new Map<string, string>());
         const dMap = dirImagesMap.get(dir)!;
         dMap.set(rawBase, dataUrl);
         if (normalized) dMap.set(normalized, dataUrl);
+        if (noTrackNorm) dMap.set(noTrackNorm, dataUrl);
 
-        if (isCoverNameRx.test(rawBase) || isCoverNameRx.test(normalized) || dirImageCount.get(dir) === 1) {
-          if (!dirCoverMap.has(dir) || isCoverNameRx.test(rawBase)) {
-            dirCoverMap.set(dir, dataUrl);
-          }
+        let coverScore = scoreCoverCandidate(rawBase, normalized);
+        if (folderNameKey && normalized && (normalized === folderNameKey || normalized.includes(folderNameKey))) {
+          coverScore = Math.max(coverScore, 90);
         }
-        if (isCoverNameRx.test(rawBase) || imageEntries.length === 1) {
+
+        const prevDirScore = dirCoverScoreMap.get(dir) ?? -1;
+        if (coverScore > prevDirScore) {
+          dirCoverScoreMap.set(dir, coverScore);
+          dirCoverMap.set(dir, dataUrl);
+        }
+
+        if (coverScore > globalFolderCoverScore) {
+          globalFolderCoverScore = coverScore;
           globalFolderCover = dataUrl;
         }
       } catch {
         // Skip unreadable image file
       }
     }
+
+    const lookupImageInDirHierarchy = (dir: string, keys: string[]): string | undefined => {
+      for (const ancDir of getAncestorDirs(dir)) {
+        const dImgs = dirImagesMap.get(ancDir);
+        if (dImgs) {
+          for (const k of keys) {
+            if (!k) continue;
+            const hit = dImgs.get(k);
+            if (hit) return hit;
+          }
+        }
+      }
+      for (const ancDir of getAncestorDirs(dir)) {
+        const cover = dirCoverMap.get(ancDir);
+        if (cover) return cover;
+      }
+      return undefined;
+    };
 
     // Applying selected cover image(s) directly to existing local tracks / current track
     if (!audioEntries.length && imageEntries.length) {
@@ -4930,10 +5231,12 @@ export default function App() {
         seenIds.add(tr.id);
         const tTitle = normKey(tr.title);
         const tAlbum = normKey(tr.album || '');
+        const tFolder = normKey(tr.folder || '');
         const tCombo = normKey(`${tr.artist} - ${tr.title}`);
         const matched =
           globalImageMap.get(tTitle) ||
           (tAlbum ? globalImageMap.get(tAlbum) : undefined) ||
+          (tFolder ? globalImageMap.get(tFolder) : undefined) ||
           globalImageMap.get(tCombo) ||
           (tr.id === currentTrack?.id ? globalFolderCover || globalImageMap.values().next().value : undefined);
         if (matched) {
@@ -4982,7 +5285,10 @@ export default function App() {
     let recoveredCovers = 0;
     let recoveredLyrics = 0;
     let skipped = 0;
-    const needsArtworkLookup: Track[] = [];
+    const needsArtworkLookupMap = new Map<string, Track>();
+    const addedMetaMap = new Map<string, { dir: string; albumKey: string; hasRealCover: boolean }>();
+    const dirEmbeddedCoverMap = new Map<string, string>();
+    const albumEmbeddedCoverMap = new Map<string, string>();
     const added: Track[] = [];
     const CHUNK = 4;
     const maxIndexedDbBytes = 96 * 1024 * 1024;
@@ -5002,12 +5308,17 @@ export default function App() {
                 return null;
               }
               const relPath =
-                entry.relativePath ||
-                (file as File & { webkitRelativePath?: string }).webkitRelativePath ||
-                file.name;
+                (
+                  entry.relativePath ||
+                  (file as File & { webkitRelativePath?: string }).webkitRelativePath ||
+                  file.name
+                )
+                  .replace(/\\/g, '/')
+                  .replace(/^\/+/, '');
               const baseName = file.name.replace(/\.[^.]+$/, '');
               const baseLower = baseName.toLowerCase().trim();
               const baseNorm = normKey(baseName);
+              const baseNoTrack = normKey(stripTrackPrefix(baseName));
               const dir = getDirKey(entry);
               const dirImgs = dirImagesMap.get(dir);
 
@@ -5023,27 +5334,47 @@ export default function App() {
               const resolvedAlbum = meta.album || folderAlbum || (es ? 'Archivos locales' : 'Local files');
 
               const albumKey = normKey(meta.album || folderAlbum);
+              const artistAlbumKey = normKey(`${resolvedArtist} - ${meta.album || folderAlbum}`);
               const titleKey = normKey(resolvedTitle);
               const comboKey = normKey(`${resolvedArtist} - ${resolvedTitle}`);
+
+              const matchKeys = [
+                baseLower,
+                baseNorm,
+                baseNoTrack,
+                titleKey,
+                comboKey,
+                artistAlbumKey,
+                albumKey,
+              ].filter(Boolean);
 
               const pairedImage =
                 dirImgs?.get(baseLower) ||
                 dirImgs?.get(baseNorm) ||
+                dirImgs?.get(baseNoTrack) ||
                 globalImageMap.get(baseLower) ||
                 globalImageMap.get(baseNorm) ||
-                (albumKey ? dirImgs?.get(albumKey) || globalImageMap.get(albumKey) : undefined) ||
+                (baseNoTrack ? globalImageMap.get(baseNoTrack) : undefined) ||
                 (titleKey ? dirImgs?.get(titleKey) || globalImageMap.get(titleKey) : undefined) ||
+                (albumKey ? dirImgs?.get(albumKey) || globalImageMap.get(albumKey) : undefined) ||
                 dirImgs?.get(comboKey) ||
-                dirCoverMap.get(dir) ||
+                lookupImageInDirHierarchy(dir, matchKeys) ||
                 (singleDirImport ? globalFolderCover : undefined);
 
               const recoveredCover = meta.coverDataUrl || pairedImage;
-              if (recoveredCover) recoveredCovers++;
+              if (recoveredCover) {
+                recoveredCovers++;
+                if (dir && !dirEmbeddedCoverMap.has(dir)) dirEmbeddedCoverMap.set(dir, recoveredCover);
+                if (albumKey && !albumEmbeddedCoverMap.has(albumKey)) {
+                  albumEmbeddedCoverMap.set(albumKey, recoveredCover);
+                }
+              }
 
               const dirLyrs = dirLyricsMap.get(dir);
               const pairedLyric =
                 dirLyrs?.get(baseLower) ||
                 dirLyrs?.get(baseNorm) ||
+                (baseNoTrack ? dirLyrs?.get(baseNoTrack) : undefined) ||
                 (titleKey ? dirLyrs?.get(titleKey) : undefined) ||
                 dirLyrs?.get(comboKey) ||
                 globalLyricsMap.get(baseLower) ||
@@ -5119,8 +5450,13 @@ export default function App() {
                 finalTrack.src = URL.createObjectURL(file);
               }
 
+              addedMetaMap.set(finalTrack.id, {
+                dir,
+                albumKey,
+                hasRealCover: Boolean(recoveredCover),
+              });
               if (!recoveredCover) {
-                needsArtworkLookup.push(finalTrack);
+                needsArtworkLookupMap.set(finalTrack.id, finalTrack);
               }
               return finalTrack;
             } catch {
@@ -5141,9 +5477,37 @@ export default function App() {
         // Yield to main thread so active playback & UI gestures stay smooth in background
         await new Promise<void>((resolve) => window.setTimeout(resolve, 0));
       }
+
+      // Pass 2: Share embedded/folder covers across sibling tracks in the same folder hierarchy or album
+      for (let i = 0; i < added.length; i++) {
+        const tr = added[i];
+        const info = addedMetaMap.get(tr.id);
+        if (!info || info.hasRealCover) continue;
+        let sharedCover: string | undefined;
+        for (const anc of getAncestorDirs(info.dir)) {
+          const c = dirEmbeddedCoverMap.get(anc) || dirCoverMap.get(anc);
+          if (c) {
+            sharedCover = c;
+            break;
+          }
+        }
+        if (!sharedCover && info.albumKey) {
+          sharedCover = albumEmbeddedCoverMap.get(info.albumKey);
+        }
+        if (sharedCover) {
+          added[i] = { ...tr, cover: sharedCover };
+          needsArtworkLookupMap.delete(tr.id);
+          recoveredCovers++;
+          if ((tr.fileSize || 0) <= maxIndexedDbBytes) {
+            void updateLocalAudioTrackMetadata(tr.id, { cover: sharedCover });
+          }
+        }
+      }
     } finally {
       setLocalScanState((prev) => ({ ...prev, active: false }));
     }
+
+    const needsArtworkLookup = Array.from(needsArtworkLookupMap.values());
 
     if (!added.length) {
       showToast(
@@ -5169,28 +5533,68 @@ export default function App() {
       (tr.fileName ? addedByFile.get(tr.fileName.toLowerCase()) : undefined) ||
       (tr.title ? addedByTitle.get(normKey(tr.title)) : undefined);
 
+    const resolveSiblingCover = (tr: Track): string | undefined => {
+      const rel = String(tr.relativePath || '').replace(/\\/g, '/').replace(/^\/+/, '');
+      const idx = rel.lastIndexOf('/');
+      const dir = idx > 0 ? rel.slice(0, idx).toLowerCase() : '';
+      if (dir) {
+        for (const anc of getAncestorDirs(dir)) {
+          const hit = dirCoverMap.get(anc) || dirEmbeddedCoverMap.get(anc);
+          if (hit) return hit;
+        }
+      }
+      const albKey = normKey(tr.album || '');
+      if (albKey) {
+        const hit = albumEmbeddedCoverMap.get(albKey) || globalImageMap.get(albKey);
+        if (hit) return hit;
+      }
+      const fldKey = normKey(tr.folder || '');
+      if (fldKey) {
+        const hit = dirCoverMap.get(fldKey) || globalImageMap.get(fldKey);
+        if (hit) return hit;
+      }
+      return undefined;
+    };
+
     let healedCount = 0;
     const applyHealPatch = (tr: Track): Track => {
       if (tr.platform !== 'local') return tr;
       const replacement = matchBrokenToAdded(tr);
-      if (!replacement) return tr;
-      if (
-        isLocalTrackDisconnected(tr) ||
-        tr.src !== replacement.src ||
-        tr.storageUri !== replacement.storageUri
-      ) {
+      const trHasRealCover = Boolean(tr.cover && !isGenericFallbackCover(tr.cover));
+      const repHasRealCover = Boolean(replacement?.cover && !isGenericFallbackCover(replacement.cover));
+      const siblingCover = !trHasRealCover && !repHasRealCover ? resolveSiblingCover(tr) : undefined;
+      const healedCover = trHasRealCover
+        ? tr.cover
+        : repHasRealCover
+        ? replacement!.cover
+        : siblingCover || tr.cover;
+
+      if (replacement) {
+        if (
+          isLocalTrackDisconnected(tr) ||
+          tr.src !== replacement.src ||
+          tr.storageUri !== replacement.storageUri ||
+          (!trHasRealCover && Boolean(healedCover && !isGenericFallbackCover(healedCover)))
+        ) {
+          healedCount++;
+          return {
+            ...tr,
+            src: replacement.src,
+            storageUri: replacement.storageUri,
+            cover: healedCover,
+            duration: tr.duration || replacement.duration || 0,
+            codec: tr.codec || replacement.codec,
+            fileName: tr.fileName || replacement.fileName,
+            fileSize: tr.fileSize || replacement.fileSize,
+            relativePath: tr.relativePath || replacement.relativePath,
+          };
+        }
+        return tr;
+      }
+
+      if (!trHasRealCover && siblingCover) {
         healedCount++;
-        return {
-          ...tr,
-          src: replacement.src,
-          storageUri: replacement.storageUri,
-          cover: tr.cover && !tr.cover.startsWith('data:image/svg') ? tr.cover : replacement.cover,
-          duration: tr.duration || replacement.duration || 0,
-          codec: tr.codec || replacement.codec,
-          fileName: tr.fileName || replacement.fileName,
-          fileSize: tr.fileSize || replacement.fileSize,
-          relativePath: tr.relativePath || replacement.relativePath,
-        };
+        return { ...tr, cover: siblingCover };
       }
       return tr;
     };
@@ -5460,7 +5864,7 @@ export default function App() {
             await walkDir(entry as FileSystemDirectoryHandle, `${prefix}/${entry.name}`);
           } else if (entry.kind === 'file') {
             const fh = entry as FileSystemFileHandle;
-            if (!/\.(mp3|m4a|aac|flac|ogg|oga|opus|wav|weba|wma|alac|aiff|aif|dsf|dff|mka|mp2|m4b|mp4|3gp|amr|ape|wv|jpe?g|png|webp|gif|bmp|lrc|txt|vtt|srt|zip)$/i.test(entry.name)) continue;
+            if (!/\.(mp3|m4a|aac|flac|ogg|oga|opus|wav|weba|wma|alac|aiff|aif|dsf|dff|mka|mp2|m4b|mp4|3gp|amr|ape|wv|jpe?g|jfif|png|webp|gif|bmp|avif|svg|ico|tiff?|lrc|txt|vtt|srt|zip)$/i.test(entry.name)) continue;
             const file = await fh.getFile();
             if (isZipFileCandidate(file)) {
               const extracted = await extractZipMediaEntries(file, {
@@ -5587,7 +5991,7 @@ export default function App() {
             if (!old) return tr;
             const keepOldCover =
               old.cover &&
-              !old.cover.startsWith('data:image/svg') &&
+              !isGenericFallbackCover(old.cover) &&
               !/^http:\/\/127\.0\.0\.1:\d+\/local-art/.test(old.cover);
             return {
               ...tr,
@@ -5676,7 +6080,7 @@ export default function App() {
           if (!old) return tr;
           const keepOldCover =
             old.cover &&
-            !old.cover.startsWith('data:image/svg') &&
+            !isGenericFallbackCover(old.cover) &&
             !/^http:\/\/127\.0\.0\.1:\d+\/(local-art|saf-art)/.test(old.cover);
           return { ...tr, cover: keepOldCover ? old.cover : tr.cover };
         });
@@ -8109,9 +8513,9 @@ export default function App() {
                 className="w-10 h-10 sm:w-11 sm:h-11 shrink-0 ring-1 ring-white/15"
                 rounded={(displaySettings.miniPlayerShape || 'capsule') === 'capsule' ? 'rounded-full' : 'rounded-xl'}
               />
-              <div className="min-w-0 flex-1">
+              <div className="min-w-0 flex-1 overflow-hidden">
                 <p className="text-sm font-semibold text-white truncate">{currentTrack.title}</p>
-                <p className="text-xs text-zinc-300/90 truncate">{currentTrack.artist}</p>
+                <SlidingArtistText text={currentTrack.artist} className="text-xs text-zinc-300/90" />
               </div>
               <button
                 type="button"
@@ -8119,8 +8523,9 @@ export default function App() {
                 className="w-8 h-8 sm:w-9 sm:h-9 rounded-full text-zinc-200 hover:text-white flex items-center justify-center shrink-0"
                 aria-label={translate(lang, 'favorites')}
               >
-                <Heart
-                  className={`w-[18px] h-[18px] ${likedTrackIds.has(currentTrack.id) ? 'fill-current' : ''}`}
+                <LikeStarsIcon
+                  className="w-[19px] h-[19px]"
+                  filled={likedTrackIds.has(currentTrack.id)}
                   style={likedTrackIds.has(currentTrack.id) ? { color: accentColor } : undefined}
                 />
               </button>
@@ -8752,9 +9157,22 @@ export default function App() {
           setEqPreset('custom');
           setEqGains([...audioEngine.customGains]);
         }}
+        onChangeEqAllBands={(gains) => {
+          audioEngine.setAllBandGains(gains, true);
+          setEqPreset('custom');
+          setEqGains([...audioEngine.customGains]);
+        }}
         onChangeEqPreamp={(db) => {
           setEqPreamp(db);
           audioEngine.setPreampDb(db);
+        }}
+        onSwitchToWebAudioDriver={() => {
+          setAudioSettings((prev) => {
+            const next = { ...prev, audioDriver: 'webaudio' as const };
+            localStorage.setItem('melodic_audio_settings', JSON.stringify(next));
+            return next;
+          });
+          showToast('Web Audio DSP');
         }}
         onSelectPlatform={(p) => {
           setPlatform(p);
@@ -9176,9 +9594,10 @@ export default function App() {
                         onClick={() => toggleLike(resolvedTrack)}
                         className="min-h-[42px] px-3 rounded-2xl bg-white/[0.07] hover:bg-white/[0.12] text-zinc-100 text-xs font-medium flex items-center justify-center gap-2 transition-colors"
                       >
-                        <Heart
+                        <LikeStarsIcon
                           className="w-4 h-4"
-                          style={isLiked ? { color: accentColor, fill: accentColor } : undefined}
+                          filled={isLiked}
+                          style={isLiked ? { color: accentColor } : undefined}
                         />
                         <span className="truncate">
                           {isLiked ? (es ? 'En favoritos' : 'Favorited') : translate(lang, 'favorites')}

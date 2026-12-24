@@ -13,8 +13,14 @@ import {
 } from 'lucide-react';
 import { CoverArt } from './CoverArt';
 import { extractYouTubeId, formatTime, resolveTrackCover } from '../lib/importers';
+import { safeApiFetchJson } from '../lib/directResolver';
 import { isPersistentLocalUri, resolveLocalAudioBlobUrl } from '../lib/storage';
-import { resolveBackendUrl } from '../lib/androidBridge';
+import {
+  isAndroidApkRuntime,
+  openExternalUrl,
+  resolveBackendUrl,
+  shareNativeMediaWithCard,
+} from '../lib/androidBridge';
 import { getShortTrackCodec } from '../lib/libraryLabels';
 import { resolveLanguage } from '../i18n';
 import type { Language, Track } from '../types';
@@ -104,8 +110,27 @@ function drawRoundedRect(
   ctx.closePath();
 }
 
-async function loadImageForCanvas(coverUrl: string): Promise<HTMLImageElement | null> {
-  if (!coverUrl) return null;
+function blobToDataUrl(blob: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(typeof reader.result === 'string' ? reader.result : '');
+    reader.onerror = () => reject(new Error('Failed to read blob'));
+    reader.readAsDataURL(blob);
+  });
+}
+
+async function loadImageForCanvas(coverUrl: string, fallbackYtId?: string | null): Promise<HTMLImageElement | null> {
+  const candidates: string[] = [];
+  if (coverUrl) candidates.push(coverUrl);
+  if (coverUrl && /i\.ytimg\.com\/vi\/([^/]+)\/maxresdefault\.jpg/i.test(coverUrl)) {
+    candidates.push(coverUrl.replace(/maxresdefault\.jpg/i, 'hqdefault.jpg'));
+  }
+  if (fallbackYtId && /^[\w-]{11}$/.test(fallbackYtId)) {
+    const hq = `https://i.ytimg.com/vi/${fallbackYtId}/hqdefault.jpg`;
+    if (!candidates.includes(hq)) candidates.push(hq);
+  }
+  if (!candidates.length) return null;
+
   const tryLoad = (src: string, crossOrigin?: 'anonymous' | 'use-credentials') =>
     new Promise<HTMLImageElement | null>((resolve) => {
       const img = new Image();
@@ -113,7 +138,8 @@ async function loadImageForCanvas(coverUrl: string): Promise<HTMLImageElement | 
       const timer = window.setTimeout(() => resolve(null), 5000);
       img.onload = () => {
         window.clearTimeout(timer);
-        resolve(img);
+        if (img.naturalWidth > 0 && img.naturalHeight > 0) resolve(img);
+        else resolve(null);
       };
       img.onerror = () => {
         window.clearTimeout(timer);
@@ -122,19 +148,44 @@ async function loadImageForCanvas(coverUrl: string): Promise<HTMLImageElement | 
       img.src = src;
     });
 
-  if (coverUrl.startsWith('data:') || coverUrl.startsWith('blob:')) {
-    return await tryLoad(coverUrl);
+  const tryFetchBlobImg = async (url: string): Promise<HTMLImageElement | null> => {
+    try {
+      const res = await fetch(url);
+      if (!res.ok) return null;
+      const blob = await res.blob();
+      if (!blob.size || !blob.type.startsWith('image/')) return null;
+      const objUrl = URL.createObjectURL(blob);
+      const loaded = await tryLoad(objUrl);
+      window.setTimeout(() => URL.revokeObjectURL(objUrl), 2500);
+      return loaded;
+    } catch {
+      return null;
+    }
+  };
+
+  for (const candidate of candidates) {
+    if (candidate.startsWith('data:') || candidate.startsWith('blob:')) {
+      const loaded = await tryLoad(candidate);
+      if (loaded) return loaded;
+      continue;
+    }
+    if (typeof window !== 'undefined' && candidate.startsWith(window.location.origin)) {
+      const loaded = (await tryLoad(candidate, 'anonymous')) || (await tryFetchBlobImg(candidate));
+      if (loaded) return loaded;
+      continue;
+    }
+    if (/^https?:\/\//i.test(candidate)) {
+      const proxied = resolveBackendUrl(`/api/image-proxy?url=${encodeURIComponent(candidate)}`);
+      const viaProxy = (await tryLoad(proxied, 'anonymous')) || (await tryFetchBlobImg(proxied));
+      if (viaProxy) return viaProxy;
+      const direct = (await tryLoad(candidate, 'anonymous')) || (await tryFetchBlobImg(candidate));
+      if (direct) return direct;
+      continue;
+    }
+    const loaded = await tryLoad(candidate);
+    if (loaded) return loaded;
   }
-  if (typeof window !== 'undefined' && coverUrl.startsWith(window.location.origin)) {
-    return await tryLoad(coverUrl, 'anonymous');
-  }
-  if (/^https?:\/\//i.test(coverUrl)) {
-    const proxied = resolveBackendUrl(`/api/image-proxy?url=${encodeURIComponent(coverUrl)}`);
-    const viaProxy = await tryLoad(proxied, 'anonymous');
-    if (viaProxy) return viaProxy;
-    return await tryLoad(coverUrl, 'anonymous');
-  }
-  return await tryLoad(coverUrl);
+  return null;
 }
 
 async function renderShareCardBlob(opts: {
@@ -144,6 +195,7 @@ async function renderShareCardBlob(opts: {
   metaLine: string;
   badge: string;
   coverUrl: string;
+  fallbackYtId?: string | null;
   aspect: CardAspect;
   accentColor: string;
 }): Promise<Blob | null> {
@@ -159,7 +211,7 @@ async function renderShareCardBlob(opts: {
   ctx.fillStyle = '#09090b';
   ctx.fillRect(0, 0, width, height);
 
-  const img = await loadImageForCanvas(opts.coverUrl);
+  const img = await loadImageForCanvas(opts.coverUrl, opts.fallbackYtId);
 
   // Blurred atmospheric cover backdrop
   if (img) {
@@ -332,13 +384,52 @@ export const ShareTrackModal: React.FC<ShareTrackModalProps> = ({
   const [sharingBusy, setSharingBusy] = useState(false);
   const [copied, setCopied] = useState(false);
   const prevCardUrlRef = useRef<string>('');
+  const [resolvedYtId, setResolvedYtId] = useState<string | null>(null);
+  const [resolvedYtCover, setResolvedYtCover] = useState<string>('');
 
-  const ytId = useMemo(
+  const directYtId = useMemo(
     () => (track ? extractYouTubeId(track.youtubeId || track.src) : null),
     [track]
   );
 
-  const coverUrl = useMemo(() => (track ? resolveTrackCover(track) : ''), [track]);
+  useEffect(() => {
+    setResolvedYtId(null);
+    setResolvedYtCover('');
+    if (!track || directYtId) return;
+    const cleanTitle = String(track.title || '')
+      .replace(/\[[^\]]*\]|\([^)]*(?:official|audio|video|lyrics|letra)[^)]*\)/gi, '')
+      .replace(/\.(?:mp3|flac|m4a|ogg|opus|wav)$/i, '')
+      .trim();
+    const cleanArtist = String(track.artist || '').replace(/\s*-\s*Topic$/i, '').trim();
+    const q = [cleanTitle, cleanArtist].filter(Boolean).join(' ').trim();
+    if (!q) return;
+
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    void safeApiFetchJson<{ tracks?: Track[] }>(
+      `/api/search?q=${encodeURIComponent(q)}&platform=youtube`,
+      { signal: controller?.signal, timeoutMs: 5500 }
+    ).then((data) => {
+      if (controller?.signal.aborted) return;
+      const first = (data?.tracks || []).find((t) => extractYouTubeId(t.youtubeId || t.src));
+      const matchedId = first ? extractYouTubeId(first.youtubeId || first.src) : null;
+      if (matchedId) {
+        setResolvedYtId(matchedId);
+        if (first?.cover) setResolvedYtCover(first.cover);
+      }
+    });
+    return () => controller?.abort();
+  }, [track?.id, directYtId]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const ytId = directYtId || resolvedYtId;
+
+  const coverUrl = useMemo(() => {
+    if (!track) return '';
+    const base = resolveTrackCover(track);
+    if (base) return base;
+    if (resolvedYtCover) return resolvedYtCover;
+    if (ytId) return `https://i.ytimg.com/vi/${ytId}/hqdefault.jpg`;
+    return '';
+  }, [track, resolvedYtCover, ytId]);
 
   const videoUrl = useMemo(
     () => (ytId ? `https://youtu.be/${ytId}` : ''),
@@ -388,8 +479,8 @@ export const ShareTrackModal: React.FC<ShareTrackModalProps> = ({
     setFormat('card');
     setAspect('square');
     setIncludeDetails(true);
-    setIncludeAudioLink(hasAudio);
-    setIncludeVideoLink(hasVideo);
+    setIncludeAudioLink(true);
+    setIncludeVideoLink(true);
     setCopied(false);
   }, [track?.id]); // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -404,6 +495,7 @@ export const ShareTrackModal: React.FC<ShareTrackModalProps> = ({
       metaLine: includeDetails ? detailsMetaLine : '',
       badge: badgeLabel,
       coverUrl,
+      fallbackYtId: ytId,
       aspect,
       accentColor,
     })
@@ -429,7 +521,7 @@ export const ShareTrackModal: React.FC<ShareTrackModalProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [track, coverUrl, aspect, includeDetails, detailsMetaLine, badgeLabel, accentColor, es]);
+  }, [track, coverUrl, ytId, aspect, includeDetails, detailsMetaLine, badgeLabel, accentColor, es]);
 
   useEffect(() => {
     return () => {
@@ -582,6 +674,23 @@ export const ShareTrackModal: React.FC<ShareTrackModalProps> = ({
   const handleNativeShare = async () => {
     setSharingBusy(true);
     try {
+      if (isAndroidApkRuntime()) {
+        const activeBlob =
+          format === 'card' || cardBlob ? cardBlob : null;
+        const imageBase64 = activeBlob ? await blobToDataUrl(activeBlob).catch(() => '') : '';
+        const res = await shareNativeMediaWithCard({
+          title: `${track.title} — ${track.artist}`,
+          text: shareText,
+          url: primaryUrl || musicAudioUrl || videoUrl || undefined,
+          imageBase64: format !== 'text' ? imageBase64 : '',
+          fileName: `${sanitizeFileName(track.title)}.png`,
+        });
+        if (res.shared) {
+          onClose();
+          return;
+        }
+      }
+
       const files: File[] = [];
       if (format === 'audio' && isLocalAudioAvailable) {
         const audioFile = await loadLocalAudioFile();
@@ -611,7 +720,7 @@ export const ShareTrackModal: React.FC<ShareTrackModalProps> = ({
         await navigator.share({
           title: `${track.title} — ${track.artist}`,
           text: shareText,
-          url: primaryUrl || undefined,
+          url: primaryUrl || musicAudioUrl || videoUrl || undefined,
         });
         onClose();
         return;
@@ -626,7 +735,8 @@ export const ShareTrackModal: React.FC<ShareTrackModalProps> = ({
   };
 
   const encodedText = encodeURIComponent(shareText);
-  const encodedUrl = encodeURIComponent(primaryUrl || musicAudioUrl || videoUrl);
+  const resolvedSocialUrl = primaryUrl || musicAudioUrl || videoUrl;
+  const encodedUrl = encodeURIComponent(resolvedSocialUrl);
 
   const socialLinks = [
     {
@@ -639,8 +749,8 @@ export const ShareTrackModal: React.FC<ShareTrackModalProps> = ({
     {
       id: 'telegram',
       label: 'Telegram',
-      href: primaryUrl
-        ? `https://t.me/share/url?url=${encodedUrl}&text=${encodeURIComponent(`${track.title} — ${track.artist}`)}`
+      href: resolvedSocialUrl
+        ? `https://t.me/share/url?url=${encodedUrl}&text=${encodedText}`
         : `https://t.me/share/url?text=${encodedText}`,
       bg: 'bg-[#229ED9]/18 text-[#38bdf8] hover:bg-[#229ED9]/28',
       icon: <Send className="w-4 h-4" />,
@@ -655,8 +765,8 @@ export const ShareTrackModal: React.FC<ShareTrackModalProps> = ({
     {
       id: 'facebook',
       label: 'Facebook',
-      href: primaryUrl
-        ? `https://www.facebook.com/sharer/sharer.php?u=${encodedUrl}&quote=${encodeURIComponent(`${track.title} — ${track.artist}`)}`
+      href: resolvedSocialUrl
+        ? `https://www.facebook.com/sharer/sharer.php?u=${encodedUrl}&quote=${encodedText}`
         : `https://www.facebook.com/sharer/sharer.php?quote=${encodedText}`,
       bg: 'bg-[#1877F2]/20 text-[#60a5fa] hover:bg-[#1877F2]/30',
       icon: <span className="text-sm font-extrabold leading-none">f</span>,
@@ -865,6 +975,14 @@ export const ShareTrackModal: React.FC<ShareTrackModalProps> = ({
               href={net.href}
               target="_blank"
               rel="noopener noreferrer"
+              onClick={(e) => {
+                if (isAndroidApkRuntime()) {
+                  e.preventDefault();
+                  void openExternalUrl(net.href).catch(() => {
+                    void copyToClipboard(shareText);
+                  });
+                }
+              }}
               className={`h-11 rounded-2xl ${net.bg} flex flex-col items-center justify-center gap-0.5 text-[10.5px] font-semibold transition-colors`}
             >
               {net.icon}

@@ -6,12 +6,15 @@ import android.content.Context;
 import android.content.res.AssetFileDescriptor;
 import android.database.Cursor;
 import android.graphics.Bitmap;
+import android.graphics.Point;
 import android.media.MediaExtractor;
 import android.media.MediaFormat;
 import android.media.MediaMetadataRetriever;
 import android.net.Uri;
 import android.os.Build;
+import android.provider.DocumentsContract;
 import android.provider.MediaStore;
+import android.util.Base64;
 import android.util.Size;
 import java.io.BufferedInputStream;
 import java.io.ByteArrayOutputStream;
@@ -471,6 +474,10 @@ public class MelodicLoopbackServer {
                     } catch (Exception ignored) {}
                 }
             }
+
+            if (artBytes == null) {
+                artBytes = extractEmbeddedArtDirect(songUri);
+            }
         }
 
         if (artBytes == null && albumId > 0) {
@@ -506,15 +513,7 @@ public class MelodicLoopbackServer {
             return;
         }
 
-        if (artBytes.length > 4 && (artBytes[0] & 0xFF) == 0x89 && artBytes[1] == 0x50) {
-            mime = "image/png";
-        } else if (
-            artBytes.length > 12 &&
-            artBytes[0] == 'R' && artBytes[1] == 'I' && artBytes[2] == 'F' && artBytes[3] == 'F' &&
-            artBytes[8] == 'W' && artBytes[9] == 'E' && artBytes[10] == 'B' && artBytes[11] == 'P'
-        ) {
-            mime = "image/webp";
-        }
+        mime = detectImageMime(artBytes, mime);
         Map<String, String> extra = new HashMap<>();
         extra.put("Cache-Control", "public, max-age=86400");
         writeHeaders(out, 200, "OK", mime, artBytes.length, extra);
@@ -660,11 +659,64 @@ public class MelodicLoopbackServer {
     }
 
     private static File findSidecarCoverFile(String audioPath) {
-        String[] exts = new String[] { ".jpg", ".jpeg", ".png", ".webp" };
+        String[] exts = new String[] { ".jpg", ".jpeg", ".jfif", ".png", ".webp", ".gif", ".bmp" };
         String[] commonNames = new String[] {
-            "cover", "folder", "front", "albumart", "album", "artwork", "portada", "caratula"
+            "cover", "folder", "front", "albumart", "album", "artwork", "portada", "caratula", "thumb", "disc"
         };
-        return findSidecarFile(audioPath, exts, commonNames, 8 * 1024 * 1024);
+        File direct = findSidecarFile(audioPath, exts, commonNames, 8 * 1024 * 1024);
+        if (direct != null) return direct;
+        if (audioPath == null || audioPath.isEmpty()) return null;
+        try {
+            File audioFile = new File(audioPath);
+            File parent = audioFile.getParentFile();
+            if (parent != null && parent.isDirectory() && parent.canRead()) {
+                File[] children = parent.listFiles();
+                if (children != null) {
+                    File best = pickBestImageInDirectory(children, exts, 8 * 1024 * 1024);
+                    if (best != null) return best;
+                }
+                File grandParent = parent.getParentFile();
+                if (grandParent != null && grandParent.isDirectory() && grandParent.canRead()) {
+                    File[] parentChildren = grandParent.listFiles();
+                    if (parentChildren != null) {
+                        return pickBestImageInDirectory(parentChildren, exts, 8 * 1024 * 1024);
+                    }
+                }
+            }
+        } catch (Exception ignored) {}
+        return null;
+    }
+
+    private static File pickBestImageInDirectory(File[] files, String[] exts, long maxBytes) {
+        File best = null;
+        int bestScore = -1;
+        for (File f : files) {
+            if (!f.isFile() || !f.canRead()) continue;
+            long len = f.length();
+            if (len <= 0 || len > maxBytes) continue;
+            String lower = f.getName().toLowerCase(Locale.ROOT);
+            boolean hasImgExt = false;
+            for (String ext : exts) {
+                if (lower.endsWith(ext)) {
+                    hasImgExt = true;
+                    break;
+                }
+            }
+            if (!hasImgExt) continue;
+            int dot = lower.lastIndexOf('.');
+            String base = dot > 0 ? lower.substring(0, dot) : lower;
+            boolean avoid = base.matches(".*(back|rear|tray|matrix|obi|spine).*");
+            int score = 10;
+            if (base.matches("^(cover|folder|front|albumart|album|artwork|portada|caratula)$")) score = 100;
+            else if (base.matches(".*(cover|folder|front|albumart|artwork|portada|caratula).*") && !avoid) score = 85;
+            else if (base.matches("^(thumb|disc|cd|booklet|sleeve)$")) score = 70;
+            else if (avoid) score = 15;
+            if (score > bestScore) {
+                bestScore = score;
+                best = f;
+            }
+        }
+        return best;
     }
 
     private static File findSidecarLyricsFile(String audioPath) {
@@ -742,7 +794,233 @@ public class MelodicLoopbackServer {
         String lower = name == null ? "" : name.toLowerCase(Locale.ROOT);
         if (lower.endsWith(".png")) return "image/png";
         if (lower.endsWith(".webp")) return "image/webp";
+        if (lower.endsWith(".gif")) return "image/gif";
+        if (lower.endsWith(".bmp")) return "image/bmp";
+        if (lower.endsWith(".avif")) return "image/avif";
+        if (lower.endsWith(".svg")) return "image/svg+xml";
+        if (lower.endsWith(".ico")) return "image/x-icon";
+        if (lower.endsWith(".tif") || lower.endsWith(".tiff")) return "image/tiff";
         return "image/jpeg";
+    }
+
+    private static String detectImageMime(byte[] bytes, String fallbackMime) {
+        if (bytes != null && bytes.length > 4) {
+            if ((bytes[0] & 0xFF) == 0xFF && (bytes[1] & 0xFF) == 0xD8) return "image/jpeg";
+            if ((bytes[0] & 0xFF) == 0x89 && bytes[1] == 0x50 && bytes[2] == 0x4E && bytes[3] == 0x47) return "image/png";
+            if (bytes[0] == 'G' && bytes[1] == 'I' && bytes[2] == 'F' && bytes[3] == '8') return "image/gif";
+            if (bytes[0] == 'B' && bytes[1] == 'M') return "image/bmp";
+            if (
+                bytes.length > 12 &&
+                bytes[0] == 'R' && bytes[1] == 'I' && bytes[2] == 'F' && bytes[3] == 'F' &&
+                bytes[8] == 'W' && bytes[9] == 'E' && bytes[10] == 'B' && bytes[11] == 'P'
+            ) {
+                return "image/webp";
+            }
+            if (
+                bytes.length > 12 &&
+                bytes[4] == 'f' && bytes[5] == 't' && bytes[6] == 'y' && bytes[7] == 'p' &&
+                bytes[8] == 'a' && bytes[9] == 'v' && bytes[10] == 'i' && bytes[11] == 'f'
+            ) {
+                return "image/avif";
+            }
+        }
+        return (fallbackMime != null && !fallbackMime.isEmpty()) ? fallbackMime : "image/jpeg";
+    }
+
+    private byte[] extractEmbeddedArtDirect(Uri contentUri) {
+        if (contentUri == null) return null;
+        try (InputStream is = appContext.getContentResolver().openInputStream(contentUri)) {
+            if (is == null) return null;
+            byte[] head = readStreamBounded(is, 6 * 1024 * 1024);
+            if (head == null || head.length < 16) return null;
+
+            // FLAC stream
+            if (head[0] == 'f' && head[1] == 'L' && head[2] == 'a' && head[3] == 'C') {
+                return extractFlacPicture(head, 4);
+            }
+            // ID3v2 tag (MP3, WAV/AIFF-wrapped or DSF/FLAC prepended)
+            if (head[0] == 'I' && head[1] == 'D' && head[2] == '3' && head.length >= 10) {
+                byte[] id3Art = extractId3v2Picture(head);
+                if (id3Art != null) return id3Art;
+            }
+            // OGG container (METADATA_BLOCK_PICTURE=)
+            if (head[0] == 'O' && head[1] == 'g' && head[2] == 'g' && head[3] == 'S') {
+                byte[] oggArt = extractOggPicture(head);
+                if (oggArt != null) return oggArt;
+            }
+        } catch (Exception ignored) {}
+        return null;
+    }
+
+    private static byte[] readStreamBounded(InputStream is, int maxBytes) throws IOException {
+        ByteArrayOutputStream baos = new ByteArrayOutputStream();
+        byte[] buf = new byte[16384];
+        int total = 0;
+        int r;
+        while (total < maxBytes && (r = is.read(buf, 0, Math.min(buf.length, maxBytes - total))) != -1) {
+            baos.write(buf, 0, r);
+            total += r;
+        }
+        return baos.toByteArray();
+    }
+
+    private static byte[] extractFlacPicture(byte[] data, int offset) {
+        int pos = offset;
+        while (pos + 4 <= data.length) {
+            int header = data[pos] & 0xFF;
+            boolean isLast = (header & 0x80) != 0;
+            int blockType = header & 0x7F;
+            int blockLen = ((data[pos + 1] & 0xFF) << 16) | ((data[pos + 2] & 0xFF) << 8) | (data[pos + 3] & 0xFF);
+            pos += 4;
+            if (blockLen <= 0 || pos + blockLen > data.length) break;
+            if (blockType == 6) {
+                byte[] pic = parseFlacPictureBlock(data, pos, pos + blockLen);
+                if (pic != null) return pic;
+            }
+            pos += blockLen;
+            if (isLast) break;
+        }
+        return null;
+    }
+
+    private static byte[] parseFlacPictureBlock(byte[] data, int start, int end) {
+        int p = start;
+        if (p + 32 > end) return null;
+        p += 4; // pictureType
+        int mimeLen = readUInt32BE(data, p);
+        p += 4 + Math.max(0, mimeLen);
+        if (p + 4 > end) return null;
+        int descLen = readUInt32BE(data, p);
+        p += 4 + Math.max(0, descLen) + 16; // skip width, height, depth, colors
+        if (p + 4 > end) return null;
+        int picLen = readUInt32BE(data, p);
+        p += 4;
+        if (picLen <= 0 || p + picLen > end) return null;
+        byte[] out = new byte[picLen];
+        System.arraycopy(data, p, out, 0, picLen);
+        return out;
+    }
+
+    private static byte[] extractId3v2Picture(byte[] data) {
+        int major = data[3] & 0xFF;
+        int flags = data[5] & 0xFF;
+        int tagSize = ((data[6] & 0x7F) << 21) | ((data[7] & 0x7F) << 14) | ((data[8] & 0x7F) << 7) | (data[9] & 0x7F);
+        int limit = Math.min(data.length, 10 + tagSize);
+        int pos = 10;
+        if ((flags & 0x40) != 0 && pos + 4 <= limit) {
+            int extSize = (major == 4)
+                ? (((data[pos] & 0x7F) << 21) | ((data[pos + 1] & 0x7F) << 14) | ((data[pos + 2] & 0x7F) << 7) | (data[pos + 3] & 0x7F))
+                : readUInt32BE(data, pos);
+            pos += Math.max(4, extSize);
+        }
+        int frameHdrLen = major == 2 ? 6 : 10;
+        while (pos + frameHdrLen <= limit) {
+            if (data[pos] == 0) break;
+            String frameId = new String(data, pos, major == 2 ? 3 : 4, StandardCharsets.ISO_8859_1);
+            int frameSize;
+            if (major == 2) {
+                frameSize = ((data[pos + 3] & 0xFF) << 16) | ((data[pos + 4] & 0xFF) << 8) | (data[pos + 5] & 0xFF);
+            } else if (major == 4) {
+                frameSize = ((data[pos + 4] & 0x7F) << 21) | ((data[pos + 5] & 0x7F) << 14) | ((data[pos + 6] & 0x7F) << 7) | (data[pos + 7] & 0x7F);
+            } else {
+                frameSize = readUInt32BE(data, pos + 4);
+            }
+            pos += frameHdrLen;
+            if (frameSize <= 0 || pos + frameSize > limit) break;
+
+            if ("APIC".equals(frameId) || "PIC".equals(frameId)) {
+                int p = pos;
+                int fEnd = pos + frameSize;
+                int enc = data[p++] & 0xFF;
+                if ("PIC".equals(frameId)) {
+                    p += 3; // 3-byte image format
+                } else {
+                    while (p < fEnd && data[p] != 0) p++;
+                    p++; // null byte after MIME
+                }
+                if (p < fEnd) p++; // picture type
+                boolean utf16 = (enc == 1 || enc == 2);
+                if (utf16) {
+                    while (p + 1 < fEnd && !(data[p] == 0 && data[p + 1] == 0)) p += 2;
+                    p += 2;
+                } else {
+                    while (p < fEnd && data[p] != 0) p++;
+                    p++;
+                }
+                if (p < fEnd) {
+                    byte[] out = new byte[fEnd - p];
+                    System.arraycopy(data, p, out, 0, out.length);
+                    return out;
+                }
+            }
+            pos += frameSize;
+        }
+        return null;
+    }
+
+    private static byte[] extractOggPicture(byte[] data) {
+        // Reassemble logical packet payloads across OggS pages up to first 2MB
+        ByteArrayOutputStream packetStream = new ByteArrayOutputStream();
+        int pos = 0;
+        int limit = Math.min(data.length, 2 * 1024 * 1024);
+        while (pos + 27 <= limit) {
+            if (data[pos] != 'O' || data[pos + 1] != 'g' || data[pos + 2] != 'g' || data[pos + 3] != 'S') break;
+            int segCount = data[pos + 26] & 0xFF;
+            if (pos + 27 + segCount > limit) break;
+            int bodyLen = 0;
+            for (int i = 0; i < segCount; i++) {
+                bodyLen += (data[pos + 27 + i] & 0xFF);
+            }
+            int bodyStart = pos + 27 + segCount;
+            if (bodyStart + bodyLen > limit) break;
+            packetStream.write(data, bodyStart, bodyLen);
+            pos = bodyStart + bodyLen;
+        }
+        byte[] joined = packetStream.toByteArray();
+        String key = "METADATA_BLOCK_PICTURE=";
+        byte[] keyBytes = key.getBytes(StandardCharsets.US_ASCII);
+        int idx = indexOfBytes(joined, keyBytes);
+        if (idx < 0) return null;
+        int valStart = idx + keyBytes.length;
+        int valEnd = valStart;
+        while (valEnd < joined.length) {
+            byte b = joined[valEnd];
+            if (b == 0 || b < 0x20 || b == '=' && valEnd - valStart > 16) {
+                // Keep trailing '=' padding of base64
+                if (b != '=') break;
+            }
+            if ((b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '+' || b == '/' || b == '=' || b == '-' || b == '_') {
+                valEnd++;
+            } else {
+                break;
+            }
+        }
+        if (valEnd - valStart < 32) return null;
+        try {
+            String b64 = new String(joined, valStart, valEnd - valStart, StandardCharsets.US_ASCII);
+            byte[] block = Base64.decode(b64, Base64.DEFAULT);
+            return parseFlacPictureBlock(block, 0, block.length);
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    private static int indexOfBytes(byte[] hay, byte[] needle) {
+        for (int i = 0; i <= hay.length - needle.length; i++) {
+            boolean match = true;
+            for (int j = 0; j < needle.length; j++) {
+                if ((hay[i + j] | 0x20) != (needle[j] | 0x20)) {
+                    match = false;
+                    break;
+                }
+            }
+            if (match) return i;
+        }
+        return -1;
+    }
+
+    private static int readUInt32BE(byte[] b, int p) {
+        return ((b[p] & 0xFF) << 24) | ((b[p + 1] & 0xFF) << 16) | ((b[p + 2] & 0xFF) << 8) | (b[p + 3] & 0xFF);
     }
 
     private static String sanitizeHeaderValue(String value) {
@@ -761,6 +1039,22 @@ public class MelodicLoopbackServer {
         }
     }
 
+    private String queryContentDisplayName(ContentResolver resolver, Uri contentUri) {
+        try (Cursor c = resolver.query(
+            contentUri,
+            new String[] { DocumentsContract.Document.COLUMN_DISPLAY_NAME },
+            null,
+            null,
+            null
+        )) {
+            if (c != null && c.moveToFirst()) {
+                String n = c.getString(0);
+                if (n != null && !n.trim().isEmpty()) return n.trim();
+            }
+        } catch (Exception ignored) {}
+        return "";
+    }
+
     private void handleSafMedia(
         OutputStream out,
         Map<String, String> params,
@@ -775,8 +1069,17 @@ public class MelodicLoopbackServer {
 
         ContentResolver resolver = appContext.getContentResolver();
         String mimeType = resolver.getType(contentUri);
-        if (mimeType == null || mimeType.trim().isEmpty()) {
-            mimeType = "application/octet-stream";
+        if (mimeType == null || mimeType.trim().isEmpty() || "application/octet-stream".equalsIgnoreCase(mimeType.trim())) {
+            String displayName = queryContentDisplayName(resolver, contentUri).toLowerCase(Locale.ROOT);
+            if (displayName.endsWith(".jpg") || displayName.endsWith(".jpeg") || displayName.endsWith(".jfif")) mimeType = "image/jpeg";
+            else if (displayName.endsWith(".png")) mimeType = "image/png";
+            else if (displayName.endsWith(".webp")) mimeType = "image/webp";
+            else if (displayName.endsWith(".gif")) mimeType = "image/gif";
+            else if (displayName.endsWith(".bmp")) mimeType = "image/bmp";
+            else if (displayName.endsWith(".avif")) mimeType = "image/avif";
+            else if (displayName.endsWith(".svg")) mimeType = "image/svg+xml";
+            else if (displayName.endsWith(".ico")) mimeType = "image/x-icon";
+            else mimeType = inferAudioContentType(displayName, mimeType);
         }
 
         AssetFileDescriptor afd = null;
@@ -870,6 +1173,8 @@ public class MelodicLoopbackServer {
             return;
         }
         byte[] artBytes = null;
+        String fallbackMime = "image/jpeg";
+
         MediaMetadataRetriever mmr = new MediaMetadataRetriever();
         try {
             mmr.setDataSource(appContext, contentUri);
@@ -884,20 +1189,47 @@ public class MelodicLoopbackServer {
             } catch (Exception ignored) {}
         }
 
+        if (artBytes == null) {
+            artBytes = extractEmbeddedArtDirect(contentUri);
+        }
+
+        if (artBytes == null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            try {
+                Bitmap thumb = DocumentsContract.getDocumentThumbnail(
+                    appContext.getContentResolver(),
+                    contentUri,
+                    new Point(512, 512),
+                    null
+                );
+                if (thumb != null) {
+                    ByteArrayOutputStream baos = new ByteArrayOutputStream();
+                    thumb.compress(Bitmap.CompressFormat.JPEG, 88, baos);
+                    artBytes = baos.toByteArray();
+                    thumb.recycle();
+                }
+            } catch (Exception ignored) {}
+        }
+
+        if (artBytes == null || artBytes.length == 0) {
+            Uri fallbackUri = parseSafeContentUri(params.get("fallback"));
+            if (fallbackUri != null) {
+                try (InputStream is = appContext.getContentResolver().openInputStream(fallbackUri)) {
+                    if (is != null) {
+                        byte[] loaded = readStreamBounded(is, 8 * 1024 * 1024);
+                        if (loaded != null && loaded.length > 0) {
+                            artBytes = loaded;
+                            fallbackMime = guessImageMimeByName(queryContentDisplayName(appContext.getContentResolver(), fallbackUri));
+                        }
+                    }
+                } catch (Exception ignored) {}
+            }
+        }
+
         if (artBytes == null || artBytes.length == 0) {
             sendSimpleResponse(out, 404, "Not Found", "text/plain", new byte[0]);
             return;
         }
-        String mime = "image/jpeg";
-        if (artBytes.length > 4 && (artBytes[0] & 0xFF) == 0x89 && artBytes[1] == 0x50) {
-            mime = "image/png";
-        } else if (
-            artBytes.length > 12 &&
-            artBytes[0] == 'R' && artBytes[1] == 'I' && artBytes[2] == 'F' && artBytes[3] == 'F' &&
-            artBytes[8] == 'W' && artBytes[9] == 'E' && artBytes[10] == 'B' && artBytes[11] == 'P'
-        ) {
-            mime = "image/webp";
-        }
+        String mime = detectImageMime(artBytes, fallbackMime);
         Map<String, String> extra = new HashMap<>();
         extra.put("Cache-Control", "public, max-age=86400");
         writeHeaders(out, 200, "OK", mime, artBytes.length, extra);
@@ -1002,9 +1334,16 @@ public class MelodicLoopbackServer {
         int channels = 0;
         int bitrateKbps = json.optInt("bitrate", 0);
 
+        boolean hasEmbedded = false;
         try {
             byte[] embedded = mmr.getEmbeddedPicture();
-            json.put("hasEmbeddedCover", embedded != null && embedded.length > 0);
+            hasEmbedded = embedded != null && embedded.length > 0;
+        } catch (Exception ignored) {}
+        if (!hasEmbedded) {
+            hasEmbedded = extractEmbeddedArtDirect(contentUri) != null;
+        }
+        try {
+            json.put("hasEmbeddedCover", hasEmbedded);
         } catch (Exception ignored) {}
 
         try {

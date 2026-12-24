@@ -28,6 +28,8 @@ import {
   X,
 } from 'lucide-react';
 import { CoverArt } from './CoverArt';
+import { LikeStarsIcon } from './LikeStarsIcon';
+import { SlidingArtistText } from './SlidingArtistText';
 import { StationStarsIcon } from './StationStarsIcon';
 import { MelodicBrandMark } from './MelodicBrandMark';
 import { SmartMixModal } from './SmartMixModal';
@@ -243,6 +245,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
     return () => window.removeEventListener(LIBRARY_LABELS_EVENT, sync);
   }, []);
   const headerMenuRef = useRef<HTMLDivElement | null>(null);
+  const heroCarouselRef = useRef<HTMLDivElement | null>(null);
   const railRefs = useRef<Record<string, HTMLDivElement | null>>({});
   const [activeReleaseIdx, setActiveReleaseIdx] = useState(0);
 
@@ -389,6 +392,28 @@ export const HomeView: React.FC<HomeViewProps> = ({
     return genreFilteredPool[0] || recentHistory[0] || allTracks[0] || null;
   }, [currentTrack, currentTrackId, allTracks, recentHistory, genreFilteredPool]);
 
+  const resolvedPlayingTrack = useMemo(() => {
+    if (currentTrack) return currentTrack;
+    if (currentTrackId) {
+      return (
+        allTracks.find((t) => t.id === currentTrackId) ||
+        recentHistory.find((t) => t.id === currentTrackId) ||
+        null
+      );
+    }
+    return null;
+  }, [currentTrack, currentTrackId, allTracks, recentHistory]);
+
+  const activeHeroTrackKey = resolvedPlayingTrack?.id || '';
+  useEffect(() => {
+    if (!activeHeroTrackKey) return;
+    setActiveReleaseIdx(0);
+    const el = heroCarouselRef.current;
+    if (el && el.scrollLeft > 2) {
+      el.scrollTo({ left: 0, behavior: 'smooth' });
+    }
+  }, [activeHeroTrackKey]);
+
   const artistNewReleases = useMemo(() => {
     const subArtistNames = new Set(
       subscriptions
@@ -421,21 +446,34 @@ export const HomeView: React.FC<HomeViewProps> = ({
       if (artistKey) seenArtists.add(artistKey);
       seenIds.add(tr.id);
       out.push(tr);
-      if (out.length >= 15) return out;
-    }
-
-    // Second pass: fill up to 15 releases from remaining newest tracks
-    for (const tr of sorted) {
-      if (!tr || !tr.id || seenIds.has(tr.id)) continue;
-      seenIds.add(tr.id);
-      out.push(tr);
       if (out.length >= 15) break;
     }
 
-    if (!out.length) return [];
-    const shift = refreshTick > 0 ? (refreshTick * 3) % out.length : 0;
-    return shift ? [...out.slice(shift), ...out.slice(0, shift)] : out;
-  }, [subscriptions, genreFilteredPool, effectivePool, refreshTick]);
+    // Second pass: fill up to 15 releases from remaining newest tracks
+    if (out.length < 15) {
+      for (const tr of sorted) {
+        if (!tr || !tr.id || seenIds.has(tr.id)) continue;
+        seenIds.add(tr.id);
+        out.push(tr);
+        if (out.length >= 15) break;
+      }
+    }
+
+    const shift = out.length > 0 && refreshTick > 0 ? (refreshTick * 3) % out.length : 0;
+    const rotated = shift ? [...out.slice(shift), ...out.slice(0, shift)] : out;
+
+    if (resolvedPlayingTrack) {
+      const playingYt = resolvedPlayingTrack.youtubeId;
+      const rest = rotated.filter(
+        (t) =>
+          t.id !== resolvedPlayingTrack.id &&
+          (!playingYt || t.youtubeId !== playingYt)
+      );
+      return [resolvedPlayingTrack, ...rest].slice(0, 15);
+    }
+
+    return rotated;
+  }, [subscriptions, genreFilteredPool, effectivePool, refreshTick, resolvedPlayingTrack]);
 
   const featuredStationTrack =
     currentTrack ||
@@ -1352,25 +1390,61 @@ export const HomeView: React.FC<HomeViewProps> = ({
           </span>
         </div>
 
-        {/* Minimal floating top-right options button */}
+        {/* Minimal floating top-right Star Like + Options buttons */}
         <div
           ref={headerMenuRef}
           className="absolute top-[max(0.85rem,calc(var(--safe-top)+0.5rem))] right-3.5 sm:right-6 z-30"
         >
-          <button
-            type="button"
-            onClick={() => setHeaderMenuOpen((v) => !v)}
-            className="mix-neon-card !rounded-full w-9 h-9 flex items-center justify-center text-white transition-all"
-            style={{ ['--mix-delay' as string]: '-1.2s' }}
-            aria-label={es ? 'Opciones' : 'Options'}
-            aria-expanded={headerMenuOpen}
-            title={es ? 'Opciones' : 'Options'}
-          >
-            <span className="mix-neon-border-layer" aria-hidden="true">
-              <span className="mix-neon-ring" />
-            </span>
-            <MoreVertical className="relative z-[1] w-[18px] h-[18px] mix-neon-icon" strokeWidth={2} />
-          </button>
+          {(() => {
+            const heroActionTrack =
+              resolvedPlayingTrack ||
+              artistNewReleases[Math.min(activeReleaseIdx, Math.max(0, artistNewReleases.length - 1))] ||
+              featuredStationTrack;
+            const heroLiked = heroActionTrack ? likedTrackIds.has(heroActionTrack.id) : false;
+            return (
+              <div className="flex items-center gap-2">
+                {heroActionTrack && onToggleLike && (
+                  <button
+                    type="button"
+                    onClick={() => onToggleLike(heroActionTrack)}
+                    className="mix-neon-card !rounded-full w-9 h-9 flex items-center justify-center text-white transition-all active:scale-95"
+                    style={{ ['--mix-delay' as string]: '-0.6s' }}
+                    aria-label={translate(lang, 'favorites')}
+                    aria-pressed={heroLiked}
+                    title={`${translate(lang, 'favorites')} · ${heroActionTrack.title}`}
+                  >
+                    <span className="mix-neon-border-layer" aria-hidden="true">
+                      <span className="mix-neon-ring" />
+                    </span>
+                    <LikeStarsIcon
+                      className="relative z-[1] w-[18px] h-[18px]"
+                      filled={heroLiked}
+                      style={
+                        heroLiked
+                          ? { color: accentColor, filter: `drop-shadow(0 0 8px ${accentColor}88)` }
+                          : undefined
+                      }
+                    />
+                  </button>
+                )}
+
+                <button
+                  type="button"
+                  onClick={() => setHeaderMenuOpen((v) => !v)}
+                  className="mix-neon-card !rounded-full w-9 h-9 flex items-center justify-center text-white transition-all"
+                  style={{ ['--mix-delay' as string]: '-1.2s' }}
+                  aria-label={es ? 'Opciones' : 'Options'}
+                  aria-expanded={headerMenuOpen}
+                  title={es ? 'Opciones' : 'Options'}
+                >
+                  <span className="mix-neon-border-layer" aria-hidden="true">
+                    <span className="mix-neon-ring" />
+                  </span>
+                  <MoreVertical className="relative z-[1] w-[18px] h-[18px] mix-neon-icon" strokeWidth={2} />
+                </button>
+              </div>
+            );
+          })()}
 
           {headerMenuOpen && (
             <div className="absolute right-0 mt-2 w-68 max-h-[75vh] overflow-y-auto rounded-2xl bg-zinc-950/95 backdrop-blur-xl border border-white/15 shadow-2xl p-1.5 space-y-0.5 z-40">
@@ -1648,6 +1722,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
               </div>
             ) : artistNewReleases.length > 0 ? (
               <div
+                ref={heroCarouselRef}
                 className="flex w-full overflow-x-auto no-scrollbar snap-x snap-mandatory"
                 style={{ touchAction: 'pan-x pan-y', WebkitOverflowScrolling: 'touch' }}
                 onScroll={(e) => {
@@ -1661,7 +1736,11 @@ export const HomeView: React.FC<HomeViewProps> = ({
               >
                 {artistNewReleases.map((tr, idx) => {
                   const active = currentTrackId === tr.id;
-                  const coverRaw = idx === 0 && homeHeroImage ? homeHeroImage : resolveTrackCover(tr);
+                  const isHeroPlayingTrack = Boolean(resolvedPlayingTrack && tr.id === resolvedPlayingTrack.id);
+                  const coverRaw =
+                    idx === 0 && homeHeroImage && !isHeroPlayingTrack
+                      ? homeHeroImage
+                      : resolveTrackCover(tr);
                   const coverHi = coverRaw ? upgradeCoverUrl(coverRaw) : COVER_ARTWORKS.neonSynth;
                   return (
                     <div
@@ -1675,7 +1754,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
                           onPlayQueue(artistNewReleases, idx);
                         }
                       })}
-                      className="relative w-full min-w-full shrink-0 snap-center h-[clamp(290px,48dvh,450px)] sm:h-[485px] overflow-hidden bg-transparent cursor-pointer select-none"
+                      className="relative w-full min-w-full shrink-0 snap-center h-[clamp(318px,52dvh,490px)] sm:h-[525px] overflow-hidden bg-transparent cursor-pointer select-none"
                       style={{ touchAction: 'pan-x pan-y' }}
                     >
                       {/* Masked cover artwork dissolves smoothly at both top and bottom edges */}
@@ -1683,9 +1762,9 @@ export const HomeView: React.FC<HomeViewProps> = ({
                         className="absolute inset-0 pointer-events-none"
                         style={{
                           WebkitMaskImage:
-                            'linear-gradient(to bottom, rgba(0,0,0,0.08) 0%, rgba(0,0,0,0.52) 9%, #000 20%, #000 50%, rgba(0,0,0,0.82) 66%, rgba(0,0,0,0.42) 81%, rgba(0,0,0,0.14) 93%, transparent 100%)',
+                            'linear-gradient(to bottom, rgba(0,0,0,0.08) 0%, rgba(0,0,0,0.52) 9%, #000 20%, #000 50%, rgba(0,0,0,0.88) 60%, rgba(0,0,0,0.62) 72%, rgba(0,0,0,0.34) 83%, rgba(0,0,0,0.12) 92%, rgba(0,0,0,0.03) 97%, transparent 100%)',
                           maskImage:
-                            'linear-gradient(to bottom, rgba(0,0,0,0.08) 0%, rgba(0,0,0,0.52) 9%, #000 20%, #000 50%, rgba(0,0,0,0.82) 66%, rgba(0,0,0,0.42) 81%, rgba(0,0,0,0.14) 93%, transparent 100%)',
+                            'linear-gradient(to bottom, rgba(0,0,0,0.08) 0%, rgba(0,0,0,0.52) 9%, #000 20%, #000 50%, rgba(0,0,0,0.88) 60%, rgba(0,0,0,0.62) 72%, rgba(0,0,0,0.34) 83%, rgba(0,0,0,0.12) 92%, rgba(0,0,0,0.03) 97%, transparent 100%)',
                         }}
                       >
                         <CoverArt
@@ -1707,27 +1786,27 @@ export const HomeView: React.FC<HomeViewProps> = ({
                           maskImage: 'linear-gradient(to bottom, #000 0%, #000 48%, transparent 100%)',
                         }}
                       />
-                      {/* Bell-feathered bottom blur: peaks around the dissolve zone and tapers to transparent at the edge */}
+                      {/* Elongated bell-feathered bottom blur: builds gently from poquito to peak, then feathers cleanly out */}
                       <div
-                        className="absolute inset-x-0 bottom-0 h-[62%] backdrop-blur-[5px] pointer-events-none"
+                        className="absolute inset-x-0 bottom-0 h-[74%] backdrop-blur-[6px] pointer-events-none"
                         style={{
                           WebkitMaskImage:
-                            'linear-gradient(to bottom, transparent 0%, rgba(0,0,0,0.34) 26%, rgba(0,0,0,0.72) 56%, rgba(0,0,0,0.24) 84%, transparent 100%)',
+                            'linear-gradient(to bottom, transparent 0%, rgba(0,0,0,0.12) 18%, rgba(0,0,0,0.44) 42%, rgba(0,0,0,0.82) 66%, rgba(0,0,0,0.42) 84%, rgba(0,0,0,0.12) 94%, transparent 100%)',
                           maskImage:
-                            'linear-gradient(to bottom, transparent 0%, rgba(0,0,0,0.34) 26%, rgba(0,0,0,0.72) 56%, rgba(0,0,0,0.24) 84%, transparent 100%)',
+                            'linear-gradient(to bottom, transparent 0%, rgba(0,0,0,0.12) 18%, rgba(0,0,0,0.44) 42%, rgba(0,0,0,0.82) 66%, rgba(0,0,0,0.42) 84%, rgba(0,0,0,0.12) 94%, transparent 100%)',
                         }}
                       />
-                      {/* Soft legibility cushion behind white title + whitish frosted mist at bottom edge */}
+                      {/* Extended soft legibility cushion + gradual whitish frosted mist at lower profile */}
                       <div
-                        className="absolute inset-x-0 bottom-0 h-[66%] pointer-events-none"
+                        className="absolute inset-x-0 bottom-0 h-[76%] pointer-events-none"
                         style={{
                           background:
-                            'linear-gradient(to bottom, transparent 0%, rgba(12,12,16,0.26) 32%, rgba(24,24,30,0.44) 58%, rgba(235,240,252,0.18) 84%, rgba(255,255,255,0.24) 94%, transparent 100%)',
+                            'linear-gradient(to bottom, transparent 0%, rgba(12,12,16,0.14) 22%, rgba(22,22,28,0.34) 46%, rgba(28,30,38,0.28) 64%, rgba(232,238,252,0.15) 79%, rgba(255,255,255,0.22) 89%, rgba(255,255,255,0.09) 96%, transparent 100%)',
                         }}
                       />
 
                       {/* Bottom-Left Iniciar emisora + Typography */}
-                      <div className="absolute inset-x-0 bottom-0 px-5 sm:px-8 pb-5 pointer-events-none">
+                      <div className="absolute inset-x-0 bottom-0 px-5 sm:px-8 pb-7 sm:pb-9 pointer-events-none">
                         <button
                           type="button"
                           onPointerDown={(e) => e.stopPropagation()}
@@ -1747,7 +1826,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
                         <h1 className="font-display text-[26px] sm:text-4xl font-extrabold leading-[1.08] tracking-tight text-white line-clamp-2 drop-shadow-[0_2px_16px_rgba(0,0,0,0.95)]">
                           {tr.title}
                         </h1>
-                        <div className="flex items-center gap-2 mt-1.5 min-w-0">
+                        <div className="flex items-center gap-2 mt-1.5 min-w-0 w-full overflow-hidden">
                           {active && (
                             <span
                               className="w-2 h-2 rounded-full shrink-0"
@@ -1755,10 +1834,10 @@ export const HomeView: React.FC<HomeViewProps> = ({
                               aria-hidden="true"
                             />
                           )}
-                          <p className="text-[15px] sm:text-base text-zinc-200/95 font-medium truncate drop-shadow-[0_1px_10px_rgba(0,0,0,0.9)]">
-                            {tr.artist}
-                            {tr.year ? ` · ${tr.year}` : ''}
-                          </p>
+                          <SlidingArtistText
+                            text={`${tr.artist}${tr.year ? ` · ${tr.year}` : ''}`}
+                            className="flex-1 min-w-0 text-[15px] sm:text-base text-zinc-200/95 font-medium drop-shadow-[0_1px_10px_rgba(0,0,0,0.9)]"
+                          />
                         </div>
                       </div>
                     </div>
@@ -1766,7 +1845,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
                 })}
               </div>
             ) : (
-              <div className="relative h-[365px] sm:h-[405px] w-full overflow-hidden bg-transparent flex items-end justify-between gap-4 px-5 sm:px-8 pb-6">
+              <div className="relative h-[395px] sm:h-[435px] w-full overflow-hidden bg-transparent flex items-end justify-between gap-4 px-5 sm:px-8 pb-8">
                 {homeHeaderImage && (
                   <img
                     src={homeHeaderImage}
@@ -1775,26 +1854,26 @@ export const HomeView: React.FC<HomeViewProps> = ({
                     className="absolute inset-0 w-full h-full object-cover"
                     style={{
                       WebkitMaskImage:
-                        'linear-gradient(to bottom, transparent 0%, rgba(0,0,0,0.45) 8%, #000 20%, #000 50%, rgba(0,0,0,0.52) 76%, transparent 100%)',
+                        'linear-gradient(to bottom, transparent 0%, rgba(0,0,0,0.45) 8%, #000 20%, #000 48%, rgba(0,0,0,0.78) 62%, rgba(0,0,0,0.42) 78%, rgba(0,0,0,0.12) 92%, transparent 100%)',
                       maskImage:
-                        'linear-gradient(to bottom, transparent 0%, rgba(0,0,0,0.45) 8%, #000 20%, #000 50%, rgba(0,0,0,0.52) 76%, transparent 100%)',
+                        'linear-gradient(to bottom, transparent 0%, rgba(0,0,0,0.45) 8%, #000 20%, #000 48%, rgba(0,0,0,0.78) 62%, rgba(0,0,0,0.42) 78%, rgba(0,0,0,0.12) 92%, transparent 100%)',
                     }}
                   />
                 )}
                 <div
-                  className="absolute inset-0 backdrop-blur-[5px] pointer-events-none"
+                  className="absolute inset-0 backdrop-blur-[6px] pointer-events-none"
                   style={{
                     WebkitMaskImage:
-                      'linear-gradient(to bottom, transparent 0%, rgba(0,0,0,0.35) 35%, rgba(0,0,0,0.65) 68%, transparent 100%)',
+                      'linear-gradient(to bottom, transparent 0%, rgba(0,0,0,0.14) 24%, rgba(0,0,0,0.48) 48%, rgba(0,0,0,0.78) 70%, rgba(0,0,0,0.28) 88%, transparent 100%)',
                     maskImage:
-                      'linear-gradient(to bottom, transparent 0%, rgba(0,0,0,0.35) 35%, rgba(0,0,0,0.65) 68%, transparent 100%)',
+                      'linear-gradient(to bottom, transparent 0%, rgba(0,0,0,0.14) 24%, rgba(0,0,0,0.48) 48%, rgba(0,0,0,0.78) 70%, rgba(0,0,0,0.28) 88%, transparent 100%)',
                   }}
                 />
                 <div
                   className="absolute inset-0 pointer-events-none"
                   style={{
                     background:
-                      'linear-gradient(to bottom, rgba(255,255,255,0.24) 0%, rgba(255,255,255,0.06) 24%, rgba(16,16,22,0.24) 58%, rgba(235,240,252,0.18) 86%, rgba(255,255,255,0.22) 94%, transparent 100%)',
+                      'linear-gradient(to bottom, rgba(255,255,255,0.24) 0%, rgba(255,255,255,0.06) 24%, rgba(16,16,22,0.22) 52%, rgba(24,24,32,0.30) 68%, rgba(235,240,252,0.16) 82%, rgba(255,255,255,0.20) 90%, rgba(255,255,255,0.06) 96%, transparent 100%)',
                   }}
                 />
                 <div className="relative z-10 min-w-0">

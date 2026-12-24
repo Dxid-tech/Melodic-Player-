@@ -20,8 +20,10 @@ import android.os.PowerManager;
 import android.provider.DocumentsContract;
 import android.provider.MediaStore;
 import android.provider.Settings;
+import android.util.Base64;
 import androidx.activity.result.ActivityResult;
 import androidx.core.content.ContextCompat;
+import androidx.core.content.FileProvider;
 import com.getcapacitor.JSArray;
 import com.getcapacitor.JSObject;
 import com.getcapacitor.PermissionState;
@@ -33,6 +35,7 @@ import com.getcapacitor.annotation.CapacitorPlugin;
 import com.getcapacitor.annotation.Permission;
 import com.getcapacitor.annotation.PermissionCallback;
 import java.io.File;
+import java.io.FileOutputStream;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayDeque;
@@ -62,6 +65,7 @@ public class MelodicAudioPlugin extends Plugin {
     private static volatile MelodicLoopbackServer sharedLoopbackServer;
     private static volatile PluginCall pendingGoogleAuthCall;
     private static volatile String pendingGoogleAuthNonce;
+    private static volatile String pendingLaunchUrl = "";
     private static final Handler mainHandler = new Handler(Looper.getMainLooper());
     private ExecutorService executor;
 
@@ -156,6 +160,18 @@ public class MelodicAudioPlugin extends Plugin {
         data.put("userPaused", MediaPlaybackService.userPaused);
         data.put("nativeActive", MediaPlaybackService.isNativePlayerActive());
         plugin.notifyListeners("appBackground", data);
+    }
+
+    public static void setPendingLaunchUrl(String url) {
+        pendingLaunchUrl = url != null ? url.trim() : "";
+    }
+
+    public static void emitIncomingUrl(String url) {
+        MelodicAudioPlugin plugin = instance;
+        if (plugin == null || url == null || url.trim().isEmpty()) return;
+        JSObject data = new JSObject();
+        data.put("url", url.trim());
+        plugin.notifyListeners("incomingUrl", data);
     }
 
     public static void emitAppResume() {
@@ -524,7 +540,7 @@ public class MelodicAudioPlugin extends Plugin {
                             int isMusic = isMusicCol >= 0 ? cursor.getInt(isMusicCol) : 1;
 
                             String lowerName = fileName.toLowerCase(java.util.Locale.ROOT);
-                            boolean hasAudioExt = lowerName.matches(".*\\.(mp3|flac|m4a|aac|ogg|opus|wav|wma|webm|alac|aiff|3gp|amr)$");
+                            boolean hasAudioExt = lowerName.matches(".*\\.(mp3|flac|m4a|aac|ogg|oga|opus|wav|weba|wma|webm|alac|aiff|aif|dsf|dff|mka|mp2|m4b|mp4|3gp|amr|ape|wv)$");
                             boolean hasAudioMime = mime.toLowerCase(java.util.Locale.ROOT).startsWith("audio/") || "application/ogg".equalsIgnoreCase(mime);
                             if (isMusic == 0 && !hasAudioExt && !hasAudioMime) continue;
 
@@ -691,6 +707,49 @@ public class MelodicAudioPlugin extends Plugin {
     }
 
     @PluginMethod
+    public void setNativeEqualizer(PluginCall call) {
+        boolean enabled = Boolean.TRUE.equals(call.getBoolean("enabled", MediaPlaybackService.cachedEqEnabled));
+        float preamp = call.hasOption("preamp")
+            ? (float) Math.max(-12.0, Math.min(12.0, call.getDouble("preamp", 0.0)))
+            : MediaPlaybackService.cachedEqPreampDb;
+        float[] gains = extractEqGains(call.getArray("gains"));
+
+        MediaPlaybackService.cachedEqEnabled = enabled;
+        MediaPlaybackService.cachedEqPreampDb = preamp;
+        if (gains != null) {
+            MediaPlaybackService.cachedEqGains = gains;
+        }
+
+        if (MediaPlaybackService.isNativePlayerActive()) {
+            Intent intent = new Intent(getContext(), MediaPlaybackService.class);
+            intent.setAction(MediaPlaybackService.ACTION_UPDATE_EQ);
+            intent.putExtra(MediaPlaybackService.EXTRA_EQ_ENABLED, enabled);
+            intent.putExtra(MediaPlaybackService.EXTRA_EQ_PREAMP, preamp);
+            if (gains != null) {
+                intent.putExtra(MediaPlaybackService.EXTRA_EQ_GAINS, gains);
+            }
+            try {
+                getContext().startService(intent);
+            } catch (Exception ignored) {}
+        }
+        call.resolve();
+    }
+
+    private float[] extractEqGains(JSArray arr) {
+        if (arr == null || arr.length() != 32) return null;
+        float[] out = new float[32];
+        for (int i = 0; i < 32; i++) {
+            try {
+                double val = arr.getDouble(i);
+                if (Double.isFinite(val)) {
+                    out[i] = (float) Math.max(-12.0, Math.min(12.0, val));
+                }
+            } catch (Exception ignored) {}
+        }
+        return out;
+    }
+
+    @PluginMethod
     public void startNativeBackground(PluginCall call) {
         String url = safeStr(call.getString("url", ""));
         long mediaStoreId = -1L;
@@ -709,6 +768,16 @@ public class MelodicAudioPlugin extends Plugin {
         double duration = Math.max(0.0, call.getDouble("duration", 0.0));
         double volume = Math.max(0.0, Math.min(1.0, call.getDouble("volume", 0.9)));
         double playbackRate = Math.max(0.5, Math.min(2.0, call.getDouble("playbackRate", 1.0)));
+        if (call.hasOption("eqEnabled")) {
+            MediaPlaybackService.cachedEqEnabled = Boolean.TRUE.equals(call.getBoolean("eqEnabled", true));
+        }
+        if (call.hasOption("eqPreamp")) {
+            MediaPlaybackService.cachedEqPreampDb = (float) Math.max(-12.0, Math.min(12.0, call.getDouble("eqPreamp", 0.0)));
+        }
+        float[] eqGains = extractEqGains(call.getArray("eqGains"));
+        if (eqGains != null) {
+            MediaPlaybackService.cachedEqGains = eqGains;
+        }
 
         MediaPlaybackService.cachedSourceUrl = url;
         MediaPlaybackService.cachedMediaStoreId = mediaStoreId;
@@ -734,6 +803,9 @@ public class MelodicAudioPlugin extends Plugin {
         intent.putExtra(MediaPlaybackService.EXTRA_COVER, call.getString("cover", ""));
         intent.putExtra(MediaPlaybackService.EXTRA_IS_PLAYING, true);
         intent.putExtra(MediaPlaybackService.EXTRA_USER_PAUSED, false);
+        intent.putExtra(MediaPlaybackService.EXTRA_EQ_ENABLED, MediaPlaybackService.cachedEqEnabled);
+        intent.putExtra(MediaPlaybackService.EXTRA_EQ_PREAMP, MediaPlaybackService.cachedEqPreampDb);
+        intent.putExtra(MediaPlaybackService.EXTRA_EQ_GAINS, MediaPlaybackService.cachedEqGains);
 
         boolean started = false;
         try {
@@ -840,6 +912,122 @@ public class MelodicAudioPlugin extends Plugin {
                 call.resolve(ret);
             }
         }
+    }
+
+    @PluginMethod
+    public void consumePendingLaunchUrl(PluginCall call) {
+        String url = pendingLaunchUrl != null ? pendingLaunchUrl : "";
+        pendingLaunchUrl = "";
+        JSObject ret = new JSObject();
+        ret.put("url", url);
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void openDefaultLinksSettings(PluginCall call) {
+        String pkg = getContext().getPackageName();
+        boolean opened = false;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            try {
+                Intent intent = new Intent(Settings.ACTION_APP_OPEN_BY_DEFAULT_SETTINGS);
+                intent.setData(Uri.parse("package:" + pkg));
+                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                getContext().startActivity(intent);
+                opened = true;
+            } catch (Exception ignored) {}
+        }
+        if (!opened) {
+            try {
+                Intent intent = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS);
+                intent.setData(Uri.parse("package:" + pkg));
+                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                getContext().startActivity(intent);
+                opened = true;
+            } catch (Exception ignored) {}
+        }
+        JSObject ret = new JSObject();
+        ret.put("opened", opened);
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void shareMediaWithCard(PluginCall call) {
+        final String title = safeStr(call.getString("title", "Melodic"));
+        final String text = call.getString("text", "");
+        final String url = call.getString("url", "");
+        final String imageBase64 = call.getString("imageBase64", "");
+        final String rawFileName = safeStr(call.getString("fileName", "melodic_share_card.png"));
+        final String safeFileName = rawFileName.replaceAll("[^a-zA-Z0-9._-]", "_");
+
+        String combinedText = text != null ? text.trim() : "";
+        if (url != null && !url.trim().isEmpty() && !combinedText.contains(url.trim())) {
+            combinedText = combinedText.isEmpty() ? url.trim() : (combinedText + "\n" + url.trim());
+        }
+        final String finalShareText = combinedText;
+
+        executor.execute(() -> {
+            Uri imageUri = null;
+            if (imageBase64 != null && !imageBase64.isEmpty()) {
+                try {
+                    String pureBase64 = imageBase64;
+                    int commaIdx = pureBase64.indexOf(',');
+                    if (commaIdx >= 0) {
+                        pureBase64 = pureBase64.substring(commaIdx + 1);
+                    }
+                    byte[] bytes = Base64.decode(pureBase64, Base64.DEFAULT);
+                    if (bytes != null && bytes.length > 0) {
+                        File shareDir = new File(getContext().getCacheDir(), "share");
+                        if (!shareDir.exists()) shareDir.mkdirs();
+                        File outFile = new File(shareDir, safeFileName.endsWith(".png") ? safeFileName : (safeFileName + ".png"));
+                        try (FileOutputStream fos = new FileOutputStream(outFile)) {
+                            fos.write(bytes);
+                            fos.flush();
+                        }
+                        imageUri = FileProvider.getUriForFile(
+                            getContext(),
+                            getContext().getPackageName() + ".fileprovider",
+                            outFile
+                        );
+                    }
+                } catch (Exception ignored) {
+                    imageUri = null;
+                }
+            }
+
+            final Uri finalImageUri = imageUri;
+            mainHandler.post(() -> {
+                try {
+                    Intent sendIntent = new Intent(Intent.ACTION_SEND);
+                    if (finalImageUri != null) {
+                        sendIntent.setType("image/png");
+                        sendIntent.putExtra(Intent.EXTRA_STREAM, finalImageUri);
+                        sendIntent.setClipData(ClipData.newRawUri("Carátula", finalImageUri));
+                        sendIntent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                    } else {
+                        sendIntent.setType("text/plain");
+                    }
+                    if (!title.isEmpty()) {
+                        sendIntent.putExtra(Intent.EXTRA_SUBJECT, title);
+                    }
+                    if (!finalShareText.isEmpty()) {
+                        sendIntent.putExtra(Intent.EXTRA_TEXT, finalShareText);
+                    }
+                    Intent chooser = Intent.createChooser(sendIntent, title.isEmpty() ? "Compartir canción" : title);
+                    chooser.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                    getContext().startActivity(chooser);
+
+                    JSObject ret = new JSObject();
+                    ret.put("shared", true);
+                    ret.put("withImage", finalImageUri != null);
+                    call.resolve(ret);
+                } catch (Exception e) {
+                    JSObject ret = new JSObject();
+                    ret.put("shared", false);
+                    ret.put("error", e.getMessage() != null ? e.getMessage() : "Error opening Android share sheet");
+                    call.resolve(ret);
+                }
+            });
+        });
     }
 
     private Intent[] buildAutostartIntents() {
@@ -1135,6 +1323,7 @@ public class MelodicAudioPlugin extends Plugin {
 
                 ArrayDeque<SafDirEntry> queue = new ArrayDeque<>();
                 Set<String> visitedDirs = new HashSet<>();
+                Map<String, String> parentCoverMap = new HashMap<>();
                 queue.add(new SafDirEntry(rootDocId, treeName, treeName));
                 visitedDirs.add(rootDocId);
 
@@ -1150,9 +1339,12 @@ public class MelodicAudioPlugin extends Plugin {
                     Uri childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, curDir.docId);
                     Map<String, String> imageByBase = new HashMap<>();
                     String folderCommonCoverUri = "";
+                    int folderCommonCoverScore = -1;
+                    String inheritedParentCover = parentCoverMap.get(curDir.relDir);
                     Map<String, String[]> lyricsByBase = new HashMap<>(); // [uri, fileName, prioStr]
 
                     List<String[]> rawAudio = new ArrayList<>(); // [docUri, fileName, mime, sizeStr]
+                    List<SafDirEntry> childDirs = new ArrayList<>();
 
                     try (Cursor cursor = resolver.query(childrenUri, proj, null, null, null)) {
                         if (cursor != null) {
@@ -1173,7 +1365,7 @@ public class MelodicAudioPlugin extends Plugin {
                                     if (!visitedDirs.contains(docId)) {
                                         visitedDirs.add(docId);
                                         String nextRel = curDir.relDir + "/" + name;
-                                        queue.add(new SafDirEntry(docId, nextRel, name));
+                                        childDirs.add(new SafDirEntry(docId, nextRel, name));
                                     }
                                     continue;
                                 }
@@ -1186,8 +1378,13 @@ public class MelodicAudioPlugin extends Plugin {
                                     rawAudio.add(new String[] { docUriStr, name, mime, String.valueOf(size) });
                                 } else if (isSafImageFile(lower, mime)) {
                                     String base = stripExtension(lower);
+                                    String stripped = stripTrackNumberPrefix(base);
                                     imageByBase.put(base, docUriStr);
-                                    if (folderCommonCoverUri.isEmpty() && isCommonCoverName(base)) {
+                                    if (!stripped.isEmpty()) imageByBase.put(stripped, docUriStr);
+
+                                    int score = scoreSafCoverName(base, curDir.folderName.toLowerCase(Locale.ROOT));
+                                    if (score > folderCommonCoverScore) {
+                                        folderCommonCoverScore = score;
                                         folderCommonCoverUri = docUriStr;
                                     }
                                 } else if (isSafLyricsFile(lower)) {
@@ -1205,8 +1402,18 @@ public class MelodicAudioPlugin extends Plugin {
                         // Continue scanning remaining sibling folders if one provider folder fails
                     }
 
-                    if (folderCommonCoverUri.isEmpty() && imageByBase.size() == 1) {
+                    if (folderCommonCoverUri.isEmpty() && !imageByBase.isEmpty()) {
                         folderCommonCoverUri = imageByBase.values().iterator().next();
+                    }
+
+                    String effectiveInheritanceCover = !folderCommonCoverUri.isEmpty()
+                        ? folderCommonCoverUri
+                        : inheritedParentCover;
+                    for (SafDirEntry child : childDirs) {
+                        if (effectiveInheritanceCover != null && !effectiveInheritanceCover.isEmpty()) {
+                            parentCoverMap.put(child.relDir, effectiveInheritanceCover);
+                        }
+                        queue.add(child);
                     }
 
                     for (String[] a : rawAudio) {
@@ -1219,6 +1426,7 @@ public class MelodicAudioPlugin extends Plugin {
 
                         String rawBase = stripExtension(fileName);
                         String baseLower = rawBase.toLowerCase(Locale.ROOT);
+                        String baseNoTrack = stripTrackNumberPrefix(baseLower);
 
                         String parsedArtist = "";
                         String parsedTitle = rawBase;
@@ -1233,18 +1441,29 @@ public class MelodicAudioPlugin extends Plugin {
                         }
 
                         String matchedCoverUri = imageByBase.get(baseLower);
+                        if ((matchedCoverUri == null || matchedCoverUri.isEmpty()) && !baseNoTrack.isEmpty()) {
+                            matchedCoverUri = imageByBase.get(baseNoTrack);
+                        }
                         if (matchedCoverUri == null || matchedCoverUri.isEmpty()) {
                             matchedCoverUri = folderCommonCoverUri;
                         }
+                        if (matchedCoverUri == null || matchedCoverUri.isEmpty()) {
+                            matchedCoverUri = inheritedParentCover;
+                        }
                         String[] matchedLyrics = lyricsByBase.get(baseLower);
+                        if (matchedLyrics == null && !baseNoTrack.isEmpty()) {
+                            matchedLyrics = lyricsByBase.get(baseNoTrack);
+                        }
 
                         String encodedUri = urlEncodeUtf8(docUriStr);
                         String streamUrl = !origin.isEmpty() ? (origin + "/saf-media?uri=" + encodedUri) : docUriStr;
                         String artUrl = "";
-                        if (matchedCoverUri != null && !matchedCoverUri.isEmpty() && !origin.isEmpty()) {
-                            artUrl = origin + "/saf-media?uri=" + urlEncodeUtf8(matchedCoverUri);
-                        } else if (!origin.isEmpty()) {
-                            artUrl = origin + "/saf-art?uri=" + encodedUri;
+                        if (!origin.isEmpty()) {
+                            if (matchedCoverUri != null && !matchedCoverUri.isEmpty()) {
+                                artUrl = origin + "/saf-art?uri=" + encodedUri + "&fallback=" + urlEncodeUtf8(matchedCoverUri);
+                            } else {
+                                artUrl = origin + "/saf-art?uri=" + encodedUri;
+                            }
                         }
 
                         JSObject item = new JSObject();
@@ -1329,15 +1548,38 @@ public class MelodicAudioPlugin extends Plugin {
 
     private static boolean isSafImageFile(String lowerName, String mime) {
         if (mime != null && mime.toLowerCase(Locale.ROOT).startsWith("image/")) return true;
-        return lowerName.matches(".*\\.(jpe?g|png|webp|gif|bmp)$");
+        return lowerName.matches(".*\\.(jpe?g|jfif|png|webp|gif|bmp|avif|svg|ico|tiff?)$");
     }
 
     private static boolean isSafLyricsFile(String lowerName) {
         return lowerName.matches(".*\\.(lrc|vtt|srt|txt)$");
     }
 
-    private static boolean isCommonCoverName(String baseLower) {
-        return baseLower.matches("^(cover|folder|front|album|albumart|albumartsmall|artwork|portada|caratula|thumb|disc)$");
+    private static String stripTrackNumberPrefix(String baseLower) {
+        if (baseLower == null) return "";
+        return baseLower.replaceFirst("^\\s*(?:\\d{1,3}|[a-z]?\\d{1,2})\\s*[-._)\\]]+\\s*", "").trim();
+    }
+
+    private static int scoreSafCoverName(String baseLower, String folderLower) {
+        if (baseLower == null || baseLower.isEmpty()) return 0;
+        if (baseLower.matches("^(cover|folder|front|album|albumart|albumartsmall|artwork|portada|caratula|carátula|jacket)$")) {
+            return 100;
+        }
+        if (folderLower != null && !folderLower.isEmpty() && (baseLower.equals(folderLower) || baseLower.contains(folderLower))) {
+            return 90;
+        }
+        boolean avoid = baseLower.matches(".*(back|rear|tray|matrix|obi|spine).*");
+        if (baseLower.matches(".*(cover|folder|front|portada|caratula|carátula|albumart|artwork|jacket).*") && !avoid) {
+            return 85;
+        }
+        if (baseLower.matches("^(thumb|thumbnail|disc|cd|booklet|sleeve|inlay)$")) {
+            return 70;
+        }
+        if (baseLower.matches(".*\\b(disc|cd|album|booklet|sleeve|inlay)\\b.*") && !avoid) {
+            return 55;
+        }
+        if (avoid) return 15;
+        return 10;
     }
 
     private static String stripExtension(String name) {

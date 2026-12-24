@@ -18,7 +18,6 @@ import {
   FileUp,
   FolderOpen,
   Globe,
-  Heart,
   Image as ImageIcon,
   ImageOff,
   ImagePlus,
@@ -61,13 +60,20 @@ import {
   X,
 } from 'lucide-react';
 import { CoverArt } from './CoverArt';
+import { LikeStarsIcon } from './LikeStarsIcon';
 import { StationStarsIcon } from './StationStarsIcon';
 import { SmartMixModal } from './SmartMixModal';
 import { TrackStoreLinks } from '../lib/storeLinks';
 import { getPlayerSliderStyleLabel } from './PlayerSliderStyleModal';
 import { getMiniPlayerBgLabel } from './settings/LyricsAndDownloadsSubpages';
 import type { MiniPlayerBgStyle, PlayerSliderStyle, RemoteCollection } from '../types';
-import { audioEngine, EQ_FREQUENCIES, EQ_PRESETS, formatEqFreqLabel } from '../lib/audioEngine';
+import {
+  audioEngine,
+  EQ_FREQUENCIES,
+  EQ_PRESETS,
+  formatEqFreqLabel,
+  type EqualizerEngineStatus,
+} from '../lib/audioEngine';
 import { fileToCoverDataUrl } from '../lib/audioMetadata';
 import { extractYouTubeId, formatTime } from '../lib/importers';
 import { formatByteSize, getShortTrackCodec } from '../lib/libraryLabels';
@@ -301,6 +307,50 @@ const VerticalListEqRow: React.FC<VerticalListEqRowProps> = ({
   );
 };
 
+function interpolateEqGainsForBandCount(
+  currentGains: number[],
+  activeIndices: number[],
+  changedBandIdx: number,
+  nextDb: number
+): number[] {
+  const anchorGainByIdx = new Map<number, number>();
+  for (const idx of activeIndices) {
+    anchorGainByIdx.set(idx, idx === changedBandIdx ? nextDb : (currentGains[idx] ?? 0));
+  }
+  const sortedAnchors = [...activeIndices].sort((a, b) => a - b);
+  if (sortedAnchors.length === 0) return currentGains;
+
+  return EQ_FREQUENCIES.map((freq, i) => {
+    if (anchorGainByIdx.has(i)) {
+      return Math.max(-12, Math.min(12, Math.round((anchorGainByIdx.get(i) ?? 0) * 2) / 2));
+    }
+    const first = sortedAnchors[0];
+    const last = sortedAnchors[sortedAnchors.length - 1];
+    if (i <= first) {
+      return Math.max(-12, Math.min(12, Math.round((anchorGainByIdx.get(first) ?? 0) * 2) / 2));
+    }
+    if (i >= last) {
+      return Math.max(-12, Math.min(12, Math.round((anchorGainByIdx.get(last) ?? 0) * 2) / 2));
+    }
+    for (let k = 0; k < sortedAnchors.length - 1; k++) {
+      const leftIdx = sortedAnchors[k];
+      const rightIdx = sortedAnchors[k + 1];
+      if (i > leftIdx && i < rightIdx) {
+        const logLeft = Math.log10(EQ_FREQUENCIES[leftIdx]);
+        const logRight = Math.log10(EQ_FREQUENCIES[rightIdx]);
+        const logCur = Math.log10(freq);
+        const frac = logRight > logLeft ? (logCur - logLeft) / (logRight - logLeft) : 0;
+        const smooth = 0.5 - 0.5 * Math.cos(Math.PI * frac);
+        const leftVal = anchorGainByIdx.get(leftIdx) ?? 0;
+        const rightVal = anchorGainByIdx.get(rightIdx) ?? 0;
+        const val = leftVal + (rightVal - leftVal) * smooth;
+        return Math.max(-12, Math.min(12, Math.round(val * 2) / 2));
+      }
+    }
+    return currentGains[i] ?? 0;
+  });
+}
+
 interface Equalizer32PanelProps {
   es: boolean;
   accentColor: string;
@@ -311,7 +361,10 @@ interface Equalizer32PanelProps {
   onToggleEqEnabled: (on: boolean) => void;
   onSelectEqPreset: (p: EqPresetId) => void;
   onChangeEqBand: (idx: number, val: number) => void;
+  onChangeEqAllBands?: (gains: number[]) => void;
   onChangeEqPreamp: (db: number) => void;
+  onSwitchToWebAudioDriver?: () => void;
+  onShowToast?: (msg: string) => void;
 }
 
 const Equalizer32Panel: React.FC<Equalizer32PanelProps> = ({
@@ -324,12 +377,25 @@ const Equalizer32Panel: React.FC<Equalizer32PanelProps> = ({
   onToggleEqEnabled,
   onSelectEqPreset,
   onChangeEqBand,
+  onChangeEqAllBands,
   onChangeEqPreamp,
+  onSwitchToWebAudioDriver,
+  onShowToast,
 }) => {
   const rowRefs = useRef<Record<number, HTMLDivElement | null>>({});
   const [activeBandIdx, setActiveBandIdx] = useState<number | null>(null);
   const [bandCount, setBandCount] = useState<EqBandCount>(readStoredBandCount);
   const [bandsHidden, setBandsHidden] = useState<boolean>(readStoredBandsHidden);
+  const [eqStatus, setEqStatus] = useState<EqualizerEngineStatus>(() => audioEngine.getEqualizerStatus());
+  const [retryingDirect, setRetryingDirect] = useState(false);
+
+  useEffect(() => {
+    setEqStatus(audioEngine.getEqualizerStatus());
+    const id = window.setInterval(() => {
+      setEqStatus(audioEngine.getEqualizerStatus());
+    }, 450);
+    return () => window.clearInterval(id);
+  }, []);
 
   const normalizedGains = EQ_FREQUENCIES.map((_, i) => {
     const v = Number(eqGains[i]);
@@ -419,6 +485,7 @@ const Equalizer32Panel: React.FC<Equalizer32PanelProps> = ({
             onClick={() => {
               onSelectEqPreset('flat');
               onChangeEqPreamp(0);
+              setEqStatus(audioEngine.getEqualizerStatus());
             }}
             className="h-9 px-3 rounded-full bg-zinc-900 hover:bg-zinc-800 border border-white/10 text-xs font-semibold text-zinc-300 inline-flex items-center gap-1.5"
             title={es ? 'Restablecer a plano' : 'Reset to flat'}
@@ -428,7 +495,10 @@ const Equalizer32Panel: React.FC<Equalizer32PanelProps> = ({
           </button>
           <button
             type="button"
-            onClick={() => onToggleEqEnabled(!eqEnabled)}
+            onClick={() => {
+              onToggleEqEnabled(!eqEnabled);
+              setEqStatus(audioEngine.getEqualizerStatus());
+            }}
             className={`px-4 h-9 rounded-full text-xs font-bold transition-colors ${
               eqEnabled ? 'text-zinc-950' : 'bg-zinc-800 text-zinc-400'
             }`}
@@ -438,6 +508,132 @@ const Equalizer32Panel: React.FC<Equalizer32PanelProps> = ({
           </button>
         </div>
       </div>
+
+      {/* Live DSP Engine Path Status */}
+      {eqStatus.mode === 'youtube_iframe' ? (
+        <div className="rounded-xl bg-amber-500/10 border border-amber-400/25 px-3.5 py-2.5 flex items-center justify-between gap-2.5 flex-wrap">
+          <div className="min-w-0 flex-1">
+            <p className="text-xs font-semibold text-amber-200">
+              {es
+                ? 'Reproductor integrado de YouTube (sin DSP por CORS)'
+                : 'Embedded YouTube player (DSP blocked by browser CORS)'}
+            </p>
+            <p className="text-[11px] text-amber-200/75 mt-0.5">
+              {es
+                ? 'Este video se reproduce dentro de YouTube. Usa un stream directo o archivo local para ecualización completa.'
+                : 'This video plays inside YouTube iframe. Switch to a direct stream or local audio for full EQ.'}
+            </p>
+          </div>
+          {eqStatus.canRetryDirectAudio && (
+            <button
+              type="button"
+              disabled={retryingDirect}
+              onClick={() => {
+                setRetryingDirect(true);
+                void audioEngine
+                  .retryDirectAudioForCurrentYt()
+                  .then((ok) => {
+                    setEqStatus(audioEngine.getEqualizerStatus());
+                    if (!ok) {
+                      onShowToast?.(
+                        es
+                          ? 'Este vídeo solo permite reproducción integrada de YouTube'
+                          : 'This video only allows embedded YouTube playback'
+                      );
+                    }
+                  })
+                  .finally(() => setRetryingDirect(false));
+              }}
+              className="h-8 px-3 rounded-lg bg-amber-400 text-zinc-950 text-[11px] font-bold shrink-0 disabled:opacity-60"
+            >
+              {retryingDirect
+                ? es
+                  ? 'Buscando...'
+                  : 'Checking...'
+                : es
+                ? 'Probar audio directo'
+                : 'Try direct audio'}
+            </button>
+          )}
+        </div>
+      ) : eqStatus.mode === 'html5_driver' ? (
+        <div className="rounded-xl bg-amber-500/10 border border-amber-400/25 px-3.5 py-2.5 flex items-center justify-between gap-2.5 flex-wrap">
+          <p className="text-xs text-amber-200 flex-1 min-w-[180px]">
+            {es
+              ? 'El controlador "HTML5 Directo" omite el ecualizador DSP.'
+              : '"Direct HTML5 Driver" bypasses the DSP equalizer.'}
+          </p>
+          <button
+            type="button"
+            onClick={() => {
+              onSwitchToWebAudioDriver?.();
+              audioEngine.forceEnableWebAudioEq();
+              setEqStatus(audioEngine.getEqualizerStatus());
+            }}
+            className="h-8 px-3 rounded-lg bg-amber-400 text-zinc-950 text-[11px] font-bold shrink-0"
+          >
+            {es ? 'Activar Web Audio DSP' : 'Enable Web Audio DSP'}
+          </button>
+        </div>
+      ) : eqStatus.mode === 'html5_bypass' || eqStatus.mode === 'dsp_suspended' ? (
+        <div className="rounded-xl bg-amber-500/10 border border-amber-400/25 px-3.5 py-2.5 flex items-center justify-between gap-2.5 flex-wrap">
+          <p className="text-xs text-amber-200 flex-1 min-w-[180px]">
+            {eqStatus.mode === 'dsp_suspended'
+              ? es
+                ? 'Motor Web Audio en espera; toca para activar la ecualización.'
+                : 'Web Audio DSP suspended; tap to activate equalizer.'
+              : es
+              ? 'Audio en modo directo HTML5 (sin ecualizador).'
+              : 'Audio running in HTML5 bypass (EQ bypassed).'}
+          </p>
+          <button
+            type="button"
+            onClick={() => {
+              audioEngine.forceEnableWebAudioEq();
+              setEqStatus(audioEngine.getEqualizerStatus());
+            }}
+            className="h-8 px-3 rounded-lg bg-amber-400 text-zinc-950 text-[11px] font-bold shrink-0"
+          >
+            {es ? 'Activar DSP' : 'Activate DSP'}
+          </button>
+        </div>
+      ) : (
+        <div className="rounded-xl bg-zinc-900/70 border border-white/10 px-3 py-2 flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2 min-w-0">
+            <span
+              className={`w-2 h-2 rounded-full shrink-0 ${
+                !eqEnabled
+                  ? 'bg-zinc-500'
+                  : eqStatus.mode === 'dsp_active' || eqStatus.mode === 'native_bg'
+                  ? 'bg-emerald-400'
+                  : 'bg-zinc-400'
+              }`}
+            />
+            <span className="text-[11px] text-zinc-300 truncate">
+              {!eqEnabled
+                ? es
+                  ? 'Ecualizador desactivado (Bypass)'
+                  : 'Equalizer disabled (Bypass)'
+                : eqStatus.mode === 'native_bg'
+                ? es
+                  ? 'EQ hardware Android activo en segundo plano'
+                  : 'Android hardware EQ active in background'
+                : eqStatus.mode === 'dsp_active'
+                ? es
+                  ? 'DSP 32-bit activo · Audio procesado en vivo'
+                  : '32-bit DSP active · Live audio processing'
+                : es
+                ? 'DSP Web Audio listo para reproducir'
+                : 'Web Audio DSP ready'}
+            </span>
+          </div>
+          {eqStatus.driver && (
+            <span className="text-[10px] font-mono-tabular uppercase text-zinc-500 shrink-0">
+              {eqStatus.driver}
+            </span>
+          )}
+        </div>
+      )}
 
       {/* Presets */}
       <div className="flex flex-wrap gap-1.5">
@@ -653,7 +849,20 @@ const Equalizer32Panel: React.FC<Equalizer32PanelProps> = ({
                   active={activeBandIdx === idx}
                   onFocusBand={() => setActiveBandIdx(idx)}
                   onBlurBand={() => setActiveBandIdx((prev) => (prev === idx ? null : prev))}
-                  onChange={(db) => onChangeEqBand(idx, db)}
+                  onChange={(db) => {
+                    if (bandCount < 32 && onChangeEqAllBands) {
+                      const nextGains = interpolateEqGainsForBandCount(
+                        normalizedGains,
+                        activeIndices,
+                        idx,
+                        db
+                      );
+                      onChangeEqAllBands(nextGains);
+                    } else {
+                      onChangeEqBand(idx, db);
+                    }
+                    setEqStatus(audioEngine.getEqualizerStatus());
+                  }}
                 />
               );
             })}
@@ -714,7 +923,9 @@ interface SheetsAndModalsProps {
   onToggleEqEnabled: (on: boolean) => void;
   onSelectEqPreset: (p: EqPresetId) => void;
   onChangeEqBand: (idx: number, val: number) => void;
+  onChangeEqAllBands?: (gains: number[]) => void;
   onChangeEqPreamp: (db: number) => void;
+  onSwitchToWebAudioDriver?: () => void;
   onSelectPlatform: (p: PlatformId) => void;
   onSelectLanguage: (l: Language) => void;
   onToggleService: (s: string) => void;
@@ -814,7 +1025,9 @@ export const SheetsAndModals: React.FC<SheetsAndModalsProps> = ({
   onToggleEqEnabled,
   onSelectEqPreset,
   onChangeEqBand,
+  onChangeEqAllBands,
   onChangeEqPreamp,
+  onSwitchToWebAudioDriver,
   onSelectPlatform,
   onSelectLanguage,
   onToggleService,
@@ -1452,7 +1665,7 @@ export const SheetsAndModals: React.FC<SheetsAndModalsProps> = ({
             {/* Group 3: Favorites, Rating, Exclude from mixes, Mark as played */}
             <div className="space-y-[2px]">
               <SegRow
-                icon={Heart}
+                icon={LikeStarsIcon}
                 label={
                   isLiked
                     ? es
@@ -1463,7 +1676,7 @@ export const SheetsAndModals: React.FC<SheetsAndModalsProps> = ({
                     : 'Add to favorites'
                 }
                 filledIcon={isLiked}
-                activeTint={isLiked ? '#fb7185' : undefined}
+                activeTint={isLiked ? accentColor : undefined}
                 pos="top"
                 onClick={() => {
                   onContextLike(menuTrack);
@@ -3215,7 +3428,10 @@ export const SheetsAndModals: React.FC<SheetsAndModalsProps> = ({
           onToggleEqEnabled={onToggleEqEnabled}
           onSelectEqPreset={onSelectEqPreset}
           onChangeEqBand={onChangeEqBand}
+          onChangeEqAllBands={onChangeEqAllBands}
           onChangeEqPreamp={onChangeEqPreamp}
+          onSwitchToWebAudioDriver={onSwitchToWebAudioDriver}
+          onShowToast={onShowToast}
         />
       )}
 
@@ -3888,7 +4104,7 @@ export const SheetsAndModals: React.FC<SheetsAndModalsProps> = ({
             }}
           />
           <ActionButton
-            icon={Heart}
+            icon={LikeStarsIcon}
             label={likedTrackIds.has(menuTrack.id) ? translate(lang, 'favorites') + ' ✓' : translate(lang, 'favorites')}
             onClick={() => {
               onContextLike(menuTrack);

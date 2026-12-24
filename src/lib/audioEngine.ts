@@ -14,6 +14,7 @@ import {
   startNativeBackgroundPlayback,
   reclaimNativeBackgroundPlayback,
   syncNativeBackgroundPlayback,
+  syncNativeEqualizer,
 } from './androidBridge';
 import {
   resolveTrackAudioClient,
@@ -102,6 +103,27 @@ export interface YtVideoPresentationOptions {
 
 export type YtQualityPreference = 'auto' | 'highres' | 'hd1080' | 'hd720' | 'large' | 'medium';
 export type AudioQualityPreference = 'auto' | 'lossless' | 'high' | 'normal' | 'low';
+
+export type EqualizerEngineMode =
+  | 'dsp_active'
+  | 'dsp_suspended'
+  | 'html5_driver'
+  | 'html5_bypass'
+  | 'youtube_iframe'
+  | 'native_bg'
+  | 'idle';
+
+export interface EqualizerEngineStatus {
+  mode: EqualizerEngineMode;
+  eqEnabled: boolean;
+  driver: 'webaudio' | 'html5' | 'direct';
+  audioCtxState: AudioContextState | 'uninitialized';
+  usingPlainAudio: boolean;
+  usingYtIframe: boolean;
+  nativeBgActive: boolean;
+  isPlaying: boolean;
+  canRetryDirectAudio: boolean;
+}
 
 const YT_QUALITY_ORDER: YtQualityPreference[] = ['highres', 'hd1080', 'hd720', 'large', 'medium'];
 const YT_QUALITY_PREF_KEY = 'melodic_yt_quality';
@@ -418,6 +440,7 @@ class MelodicAudioEngine {
   public onCodecChange?: (codec: string) => void;
   public onYtQualityChange?: (quality: string, available: string[]) => void;
   public onYtModeChange?: (active: boolean, videoId: string | null) => void;
+  public onEqStatusChange?: (status: EqualizerEngineStatus) => void;
 
   constructor() {
     this.audio = new Audio();
@@ -444,6 +467,7 @@ class MelodicAudioEngine {
     this.bindHtmlAudioEvents();
     this.setupMediaSessionHandlers();
     this.setupBackgroundResilience();
+    this.syncNativeEqState();
 
     if (typeof window !== 'undefined') {
       window.addEventListener('melodic-allow-previews-changed', (ev: Event) => {
@@ -465,6 +489,11 @@ class MelodicAudioEngine {
       }
     }
     return trimmed;
+  }
+
+  private isStrictBackground(): boolean {
+    if (this.nativeAppInBackground) return true;
+    return typeof document !== 'undefined' && document.hidden;
   }
 
   private isAppHiddenOrLeaving(): boolean {
@@ -606,6 +635,7 @@ class MelodicAudioEngine {
     this.lastPlaybackPosition = pos;
     this.stopBackgroundKeepAlive();
     this.silenceWebElementsForNativeBg();
+    this.emitEqStatus();
 
     void startNativeBackgroundPlayback({
       url: source.url,
@@ -618,12 +648,16 @@ class MelodicAudioEngine {
       artist: this.currentMeta.artist || '',
       album: this.currentMeta.album || '',
       cover: this.resolveAbsoluteArtworkUrl(this.currentMeta.cover),
+      eqEnabled: this.eqEnabled,
+      eqPreamp: this.preampDb,
+      eqGains: [...this.customGains],
     })
       .then((started) => {
         this.nativeBgInFlight = false;
         if (!started && this.nativeBgActive) {
           this.nativeBgActive = false;
           this.isLoadingNewTrack = false;
+          this.emitEqStatus();
           if (!this.userInitiatedPause) {
             this.activeHtmlAudio.play().catch(() => {
               this.handoffWebAudioToPlainInBackground();
@@ -698,6 +732,13 @@ class MelodicAudioEngine {
       this.onPlayStateChange?.(true);
 
       const el = this.activeHtmlAudio;
+      if (this.usingPlainAudio && this.preferredDriver !== 'html5' && !this.webAudioFailed) {
+        const promoteSrc = state.url || this.lastDirectSrc || this.fallbackDirectUrl || el.currentSrc || el.src;
+        if (promoteSrc) {
+          void this.playDirectAudioUrl(promoteSrc, this.currentCodec || undefined, undefined, this.activeLoadSeq, resumePos);
+          return;
+        }
+      }
       if (el.src) {
         try {
           if (Math.abs((el.currentTime || 0) - resumePos) > 0.75) {
@@ -710,6 +751,7 @@ class MelodicAudioEngine {
         el.play()
           .then(() => {
             this.syncPositionAndNative(true);
+            this.emitEqStatus();
           })
           .catch(() => {
             const retryUrl = state.url || this.lastDirectSrc || this.fallbackDirectUrl || el.src;
@@ -718,10 +760,17 @@ class MelodicAudioEngine {
             }
           });
       } else if (state.url || this.lastDirectSrc) {
-        void this.playDirectAudioUrl(state.url || this.lastDirectSrc!, this.currentCodec || undefined);
+        void this.playDirectAudioUrl(
+          state.url || this.lastDirectSrc!,
+          this.currentCodec || undefined,
+          undefined,
+          this.activeLoadSeq,
+          resumePos
+        );
       }
     } finally {
       this.nativeReclaimInFlight = false;
+      this.emitEqStatus();
     }
   }
 
@@ -735,6 +784,37 @@ class MelodicAudioEngine {
     if (!target) return;
     const resumePos = Number.isFinite(this.audio.currentTime) ? this.audio.currentTime : this.lastPlaybackPosition;
     this.playOnPlainAudio(target, resumePos, true);
+  }
+
+  private promotePlainToWebAudioIfPossible() {
+    if (
+      !this.usingPlainAudio ||
+      this.usingYtIframe ||
+      this.nativeBgActive ||
+      this.preferredDriver === 'html5' ||
+      this.webAudioFailed ||
+      this.isStrictBackground()
+    ) {
+      return;
+    }
+    const currentSrc = String(
+      this.lastDirectSrc || this.plainAudio.currentSrc || this.plainAudio.src || this.fallbackDirectUrl || ''
+    ).trim();
+    if (!currentSrc) return;
+    const resumePos =
+      Number.isFinite(this.plainAudio.currentTime) && this.plainAudio.currentTime > 0
+        ? this.plainAudio.currentTime
+        : this.lastPlaybackPosition;
+    const wasPlaying = this.isPlaying && !this.userInitiatedPause;
+    this.unlockAudioContext();
+    if (!wasPlaying) {
+      // Just prepare source back on Web Audio without forcing unwanted playback when paused
+      this.usingPlainAudio = false;
+      this.plainAudio.pause();
+      this.emitEqStatus();
+      return;
+    }
+    void this.playDirectAudioUrl(currentSrc, this.currentCodec || undefined, undefined, this.activeLoadSeq, resumePos);
   }
 
   private rescueYtIframeInBackground() {
@@ -1544,6 +1624,7 @@ class MelodicAudioEngine {
     if (wasActive) {
       this.onYtModeChange?.(false, null);
     }
+    this.emitEqStatus();
   }
 
   private ensureYtHostMount(): HTMLElement | null {
@@ -1791,6 +1872,7 @@ class MelodicAudioEngine {
     this.ytIgnorePauseUntil = Date.now() + 900;
     this.setCodec('YouTube');
     this.onYtModeChange?.(true, videoId);
+    this.emitEqStatus();
 
     const ready = await this.ensureYtPlayer(videoId);
     if (seq !== this.activeLoadSeq) return;
@@ -1858,21 +1940,27 @@ class MelodicAudioEngine {
         this.syncPositionAndNative(true);
         if (!isPlain && this.audioCtx && this.audioCtx.state !== 'running') {
           const playSeq = this.activeLoadSeq;
-          const hidden = typeof document !== 'undefined' && document.hidden;
-          this.audioCtx.resume().catch(() => {});
-          window.setTimeout(() => {
-            if (
-              playSeq === this.activeLoadSeq &&
-              !this.usingYtIframe &&
-              !this.usingPlainAudio &&
-              !el.paused &&
-              this.audioCtx &&
-              this.audioCtx.state !== 'running'
-            ) {
-              this.handoffWebAudioToPlainInBackground();
-            }
-          }, hidden ? 90 : 450);
+          this.audioCtx.resume().then(() => {
+            this.emitEqStatus();
+          }).catch(() => {});
+          // Only hand off to plainAudio if genuinely in background with suspended AudioContext
+          if (this.isStrictBackground()) {
+            window.setTimeout(() => {
+              if (
+                playSeq === this.activeLoadSeq &&
+                !this.usingYtIframe &&
+                !this.usingPlainAudio &&
+                !el.paused &&
+                this.isStrictBackground() &&
+                this.audioCtx &&
+                this.audioCtx.state !== 'running'
+              ) {
+                this.handoffWebAudioToPlainInBackground();
+              }
+            }, 90);
+          }
         }
+        this.emitEqStatus();
       }
     });
     el.addEventListener('loadedmetadata', () => {
@@ -2108,6 +2196,7 @@ class MelodicAudioEngine {
       if (!AudioCtx) return;
       this.audioCtx = new AudioCtx();
       this.audioCtx.onstatechange = () => {
+        this.emitEqStatus();
         if (
           this.isPlaying &&
           !this.usingYtIframe &&
@@ -2115,7 +2204,7 @@ class MelodicAudioEngine {
           this.audioCtx &&
           this.audioCtx.state !== 'running'
         ) {
-          const isBg = typeof document !== 'undefined' && document.hidden;
+          const isBg = this.isStrictBackground();
           this.audioCtx.resume().catch(() => {
             if (isBg) this.handoffWebAudioToPlainInBackground();
           });
@@ -2125,6 +2214,7 @@ class MelodicAudioEngine {
                 this.isPlaying &&
                 !this.usingYtIframe &&
                 !this.usingPlainAudio &&
+                this.isStrictBackground() &&
                 this.audioCtx &&
                 this.audioCtx.state !== 'running'
               ) {
@@ -2136,7 +2226,7 @@ class MelodicAudioEngine {
       };
       this.sourceNode = this.audioCtx.createMediaElementSource(this.audio);
       this.preampNode = this.audioCtx.createGain();
-      this.preampNode.gain.value = Math.pow(10, this.preampDb / 20);
+      this.preampNode.gain.value = this.eqEnabled ? Math.pow(10, this.preampDb / 20) : 1;
 
       this.filters = EQ_FREQUENCIES.map((freq, idx) => {
         const f = this.audioCtx!.createBiquadFilter();
@@ -2255,12 +2345,24 @@ class MelodicAudioEngine {
       this.soxCutoffRatio = opts.soxCutoffRatio;
       this.applySoxFilter();
     }
+    const prevDriver = this.preferredDriver;
     if (opts.audioDriver) {
       this.preferredDriver = opts.audioDriver;
     }
     if (routingChanged) {
       this.applyChannelRouting();
     }
+    if (opts.audioDriver && opts.audioDriver !== prevDriver && this.hasActiveSource() && !this.usingYtIframe && !this.nativeBgActive) {
+      if (opts.audioDriver === 'html5' && !this.usingPlainAudio) {
+        const targetUrl = String(this.lastDirectSrc || this.audio.currentSrc || this.audio.src || '').trim();
+        if (targetUrl) {
+          this.playOnPlainAudio(targetUrl, this.getCurrentTime(), true);
+        }
+      } else if (opts.audioDriver !== 'html5' && this.usingPlainAudio) {
+        this.promotePlainToWebAudioIfPossible();
+      }
+    }
+    this.emitEqStatus();
   }
 
   public setAudioFocusDuck(ducked: boolean) {
@@ -2305,6 +2407,7 @@ class MelodicAudioEngine {
     const seqAtStart = this.activeLoadSeq;
     this.stopYtIframe();
     this.usingPlainAudio = true;
+    this.emitEqStatus();
     const isAlreadyProxied = isProxiedStreamUrl(cleanSrc);
     const isRemoteHttp =
       /^https?:\/\//i.test(cleanSrc) &&
@@ -2547,7 +2650,8 @@ class MelodicAudioEngine {
     src: string,
     explicitCodec?: string,
     explicitMime?: string,
-    seq = this.activeLoadSeq
+    seq = this.activeLoadSeq,
+    initialSeek = 0
   ) {
     const cleanSrc = src.trim();
     this.stopYtIframe();
@@ -2599,22 +2703,28 @@ class MelodicAudioEngine {
       this.webAudioFailed ||
       (inBackground && this.isMobileWebBrowser())
     ) {
-      this.playOnPlainAudio(cleanSrc);
+      this.playOnPlainAudio(cleanSrc, initialSeek);
       return;
     }
 
-    // Ensure AudioContext actually resumes before routing audio through MediaElementAudioSourceNode
+    // In background, ensure AudioContext resumes quickly or hand off to plainAudio so background playback doesn't stall.
+    // In foreground, keep Web Audio active so the 32-band EQ always processes audio instead of silently bypassing.
     if (this.audioCtx && this.audioCtx.state !== 'running') {
-      const ctx = this.audioCtx;
-      const waitMs = inBackground ? 45 : 140;
-      await Promise.race([
-        ctx.resume().catch(() => {}),
-        new Promise<void>((resolve) => window.setTimeout(resolve, waitMs)),
-      ]);
-      if (seq !== this.activeLoadSeq) return;
-      if ((ctx.state as string) !== 'running') {
-        this.playOnPlainAudio(cleanSrc);
-        return;
+      if (inBackground) {
+        const ctx = this.audioCtx;
+        await Promise.race([
+          ctx.resume().catch(() => {}),
+          new Promise<void>((resolve) => window.setTimeout(resolve, 45)),
+        ]);
+        if (seq !== this.activeLoadSeq) return;
+        if ((ctx.state as string) !== 'running') {
+          this.playOnPlainAudio(cleanSrc, initialSeek);
+          return;
+        }
+      } else {
+        this.audioCtx.resume().then(() => {
+          this.emitEqStatus();
+        }).catch(() => {});
       }
     }
 
@@ -2624,10 +2734,15 @@ class MelodicAudioEngine {
     this.plainProxyFallbackUrl = null;
     this.plainAudio.pause();
     this.audio.volume = this.volume * normGain * duckGain;
+    this.emitEqStatus();
 
     if (isLocalOrSameOrigin) {
       this.fallbackDirectUrl = cleanSrc;
-      this.audio.crossOrigin = isLoopbackUrl || isAlreadyProxied ? 'anonymous' : null;
+      if (isLoopbackUrl || isAlreadyProxied) {
+        this.audio.crossOrigin = 'anonymous';
+      } else {
+        this.audio.removeAttribute('crossorigin');
+      }
       this.audio.src = cleanSrc;
     } else if (canDirectCors) {
       this.fallbackDirectUrl = cleanSrc;
@@ -2645,6 +2760,22 @@ class MelodicAudioEngine {
 
     this.audio.load();
     this.applyPlaybackRateToElement(this.audio);
+    if (initialSeek > 0) {
+      const applySeek = () => {
+        try {
+          if (seq === this.activeLoadSeq && Number.isFinite(initialSeek)) {
+            this.audio.currentTime = initialSeek;
+          }
+        } catch {
+          // Ignore seek failure before metadata
+        }
+      };
+      if (this.audio.readyState >= 1) {
+        applySeek();
+      } else {
+        this.audio.addEventListener('loadedmetadata', applySeek, { once: true });
+      }
+    }
     this.audio.play().catch((err: unknown) => {
       if (seq !== this.activeLoadSeq) return;
       const name = (err as { name?: string })?.name || '';
@@ -3108,12 +3239,145 @@ class MelodicAudioEngine {
     }
   }
 
+  private applyPreampGain(enabled = this.eqEnabled) {
+    if (!this.preampNode) return;
+    const targetGain = enabled ? Math.pow(10, this.preampDb / 20) : 1;
+    if (this.audioCtx) {
+      this.preampNode.gain.setTargetAtTime(targetGain, this.audioCtx.currentTime, 0.015);
+    } else {
+      this.preampNode.gain.value = targetGain;
+    }
+  }
+
+  private syncNativeEqState() {
+    syncNativeEqualizer({
+      enabled: this.eqEnabled,
+      preamp: this.preampDb,
+      gains: [...this.customGains],
+    });
+  }
+
+  private emitEqStatus() {
+    this.onEqStatusChange?.(this.getEqualizerStatus());
+  }
+
+  public getEqualizerStatus(): EqualizerEngineStatus {
+    const audioCtxState: AudioContextState | 'uninitialized' = this.audioCtx
+      ? this.audioCtx.state
+      : 'uninitialized';
+    const activeSource = this.hasActiveSource();
+    let mode: EqualizerEngineMode = 'idle';
+    if (this.nativeBgActive) {
+      mode = 'native_bg';
+    } else if (this.usingYtIframe && this.currentYtVideoId) {
+      mode = 'youtube_iframe';
+    } else if (this.preferredDriver === 'html5') {
+      mode = 'html5_driver';
+    } else if (this.usingPlainAudio || this.webAudioFailed) {
+      mode = 'html5_bypass';
+    } else if (activeSource) {
+      mode = this.audioCtx && this.audioCtx.state === 'running' ? 'dsp_active' : 'dsp_suspended';
+    } else if (this.audioCtx) {
+      mode = this.audioCtx.state === 'running' ? 'dsp_active' : 'dsp_suspended';
+    }
+    return {
+      mode,
+      eqEnabled: this.eqEnabled,
+      driver: this.preferredDriver,
+      audioCtxState,
+      usingPlainAudio: this.usingPlainAudio,
+      usingYtIframe: this.usingYtIframe,
+      nativeBgActive: this.nativeBgActive,
+      isPlaying: this.isPlaying,
+      canRetryDirectAudio: Boolean(this.usingYtIframe && this.currentYtVideoId),
+    };
+  }
+
+  public forceEnableWebAudioEq() {
+    if (this.preferredDriver === 'html5') {
+      this.preferredDriver = 'webaudio';
+    }
+    this.unlockAudioContext();
+    if (this.audioCtx && this.audioCtx.state !== 'running') {
+      this.audioCtx.resume().then(() => {
+        this.emitEqStatus();
+      }).catch(() => {});
+    }
+    this.promotePlainToWebAudioIfPossible();
+    this.syncNativeEqState();
+    this.emitEqStatus();
+  }
+
+  public async retryDirectAudioForCurrentYt(): Promise<boolean> {
+    if (!this.usingYtIframe || !this.currentYtVideoId) return false;
+    const ytId = this.currentYtVideoId;
+    const meta = this.currentYtMeta;
+    const seq = ++this.activeLoadSeq;
+    const resumeAt = Math.max(0, this.getCurrentTime());
+    const params = new URLSearchParams({ videoId: ytId });
+    if (meta?.title) params.set('title', meta.title);
+    if (meta?.artist) params.set('artist', meta.artist);
+    if (typeof meta?.duration === 'number' && meta.duration > 0) {
+      params.set('duration', String(Math.round(meta.duration)));
+    }
+    const ytData = await safeApiFetchJson<{ url?: string | null; source?: string | null }>(
+      `/api/yt-audio?${params.toString()}`,
+      { timeoutMs: 6500 }
+    );
+    if (seq !== this.activeLoadSeq) return false;
+    let resolvedUrl = ytData?.url
+      ? ytData.url.startsWith('/')
+        ? resolveBackendUrl(ytData.url)
+        : ytData.url
+      : null;
+    let resolvedCodec: string | undefined =
+      ytData?.source === 'soundcloud'
+        ? 'MP3 · SoundCloud Backup'
+        : ytData?.source === 'saavn'
+        ? 'AAC · 320 kbps'
+        : undefined;
+    if (!resolvedUrl) {
+      const clientHit = await this.tryResolveFallbackStream(ytId, meta, false);
+      if (seq !== this.activeLoadSeq) return false;
+      if (clientHit?.url) {
+        resolvedUrl = clientHit.url;
+        resolvedCodec = clientHit.codec;
+      }
+    }
+    if (!resolvedUrl) return false;
+    this.fallbackYtIdOnStreamError = ytId;
+    this.fallbackYtMetaOnStreamError = meta;
+    await this.playDirectAudioUrl(resolvedUrl, resolvedCodec, undefined, seq, resumeAt);
+    return true;
+  }
+
+  private activateWebAudioOnEqInteraction() {
+    this.unlockAudioContext();
+    if (this.audioCtx && this.audioCtx.state !== 'running') {
+      this.audioCtx.resume().then(() => {
+        this.emitEqStatus();
+      }).catch(() => {});
+    }
+    if (this.usingPlainAudio && this.preferredDriver !== 'html5' && !this.webAudioFailed) {
+      this.promotePlainToWebAudioIfPossible();
+    }
+    this.syncNativeEqState();
+    this.emitEqStatus();
+  }
+
   public setEqEnabled(enabled: boolean) {
     this.eqEnabled = enabled;
     localStorage.setItem('melodic_eq_enabled', enabled ? '1' : '0');
     this.filters.forEach((f, idx) => {
       this.applyFilterGain(f, enabled ? this.customGains[idx] || 0 : 0);
     });
+    this.applyPreampGain(enabled);
+    if (enabled) {
+      this.activateWebAudioOnEqInteraction();
+    } else {
+      this.syncNativeEqState();
+      this.emitEqStatus();
+    }
   }
 
   public setPreset(preset: EqPresetId) {
@@ -3126,6 +3390,7 @@ class MelodicAudioEngine {
     this.filters.forEach((f, idx) => {
       this.applyFilterGain(f, this.eqEnabled ? this.customGains[idx] || 0 : 0);
     });
+    this.activateWebAudioOnEqInteraction();
   }
 
   public setBandGain(bandIndex: number, db: number) {
@@ -3138,6 +3403,7 @@ class MelodicAudioEngine {
     if (this.filters[bandIndex]) {
       this.applyFilterGain(this.filters[bandIndex], this.eqEnabled ? clamped : 0);
     }
+    this.activateWebAudioOnEqInteraction();
   }
 
   public setAllBandGains(gains: unknown, markCustom = true) {
@@ -3150,20 +3416,15 @@ class MelodicAudioEngine {
     this.filters.forEach((f, idx) => {
       this.applyFilterGain(f, this.eqEnabled ? this.customGains[idx] || 0 : 0);
     });
+    this.activateWebAudioOnEqInteraction();
   }
 
   public setPreampDb(db: number) {
     const clamped = Math.max(-12, Math.min(12, Math.round(db * 2) / 2));
     this.preampDb = clamped;
     localStorage.setItem('melodic_eq_preamp', String(clamped));
-    if (this.preampNode) {
-      const targetGain = Math.pow(10, clamped / 20);
-      if (this.audioCtx) {
-        this.preampNode.gain.setTargetAtTime(targetGain, this.audioCtx.currentTime, 0.015);
-      } else {
-        this.preampNode.gain.value = targetGain;
-      }
-    }
+    this.applyPreampGain(this.eqEnabled);
+    this.activateWebAudioOnEqInteraction();
   }
 
   public getFrequencyData(outLength = 32): number[] {

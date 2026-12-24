@@ -1419,25 +1419,100 @@ public final class MelodicNativeApi {
         String authHeader = headerVal(headers, "Authorization");
         String accessToken = authHeader.replaceFirst("(?i)^Bearer\\s+", "").trim();
         if (accessToken.isEmpty() || accessToken.equalsIgnoreCase(authHeader.trim())) {
-            return new ApiResult(401, "{\"error\":\"Falta el token OAuth de Google / Gmail.\"}");
+            return new ApiResult(401, "{\"error\":\"Falta el token OAuth de Google / YouTube.\"}");
         }
         try {
             Map<String, String> gHdr = new HashMap<>();
             gHdr.put("Authorization", "Bearer " + accessToken);
             gHdr.put("Accept", "application/json");
             JSONArray playlists = new JSONArray();
+            JSONArray artists = new JSONArray();
             JSONArray songs = new JSONArray();
             JSONArray errors = new JSONArray();
+            JSONObject myChannel = null;
+            Set<String> seenArtists = new HashSet<>();
+            int auth401Count = 0;
+
+            try {
+                HttpResp chResp = httpGet(
+                    "https://www.googleapis.com/youtube/v3/channels?part=snippet,statistics&mine=true&maxResults=10",
+                    gHdr,
+                    8000
+                );
+                if (chResp.status == 401) {
+                    auth401Count++;
+                } else if (chResp.status >= 200 && chResp.status < 300 && chResp.body != null) {
+                    JSONObject chData = new JSONObject(chResp.body);
+                    JSONArray items = chData.optJSONArray("items");
+                    if (items != null) {
+                        for (int i = 0; i < items.length(); i++) {
+                            JSONObject ch = items.optJSONObject(i);
+                            if (ch == null) continue;
+                            String id = ch.optString("id", "").trim();
+                            JSONObject sn = ch.optJSONObject("snippet");
+                            JSONObject st = ch.optJSONObject("statistics");
+                            if (id.isEmpty() || sn == null) continue;
+                            String title = sn.optString("title", "Mi canal de YouTube");
+                            String customUrl = sn.optString("customUrl", "").trim();
+                            String handle = "";
+                            if (!customUrl.isEmpty()) {
+                                handle = customUrl.startsWith("@") ? customUrl : ("@" + customUrl.replaceFirst("^@+", ""));
+                            }
+                            String cover = "";
+                            if (sn.optJSONObject("thumbnails") != null) {
+                                JSONObject th = sn.optJSONObject("thumbnails");
+                                JSONObject best = th.optJSONObject("high") != null ? th.optJSONObject("high") : th.optJSONObject("medium");
+                                if (best != null) cover = best.optString("url", "");
+                            }
+                            String subs = st != null ? st.optString("subscriberCount", "") : "";
+                            String vids = st != null ? st.optString("videoCount", "") : "";
+                            StringBuilder subB = new StringBuilder();
+                            if (!handle.isEmpty()) subB.append(handle);
+                            if (!subs.isEmpty()) {
+                                if (subB.length() > 0) subB.append(" · ");
+                                subB.append(subs).append(" suscriptores");
+                            }
+                            if (!vids.isEmpty()) {
+                                if (subB.length() > 0) subB.append(" · ");
+                                subB.append(vids).append(" vídeos");
+                            }
+                            String subtitle = subB.length() > 0 ? subB.toString() : "Mi canal de YouTube Music";
+                            if (myChannel == null) {
+                                myChannel = new JSONObject();
+                                myChannel.put("id", id);
+                                myChannel.put("title", title);
+                                if (!handle.isEmpty()) myChannel.put("handle", handle);
+                                if (!subs.isEmpty()) myChannel.put("subscribers", subs + " suscriptores");
+                                if (!vids.isEmpty()) myChannel.put("videoCount", vids + " vídeos");
+                                myChannel.put("subtitle", subtitle);
+                                myChannel.put("cover", cover);
+                                myChannel.put("url", !handle.isEmpty() ? ("https://www.youtube.com/" + handle) : ("https://www.youtube.com/channel/" + id));
+                            }
+                            if (!seenArtists.contains(id)) {
+                                seenArtists.add(id);
+                                JSONObject art = new JSONObject();
+                                art.put("kind", "artist");
+                                art.put("id", id);
+                                art.put("title", title);
+                                art.put("subtitle", !handle.isEmpty() ? (handle + " · Mi canal") : "Mi canal de YouTube Music");
+                                art.put("cover", cover);
+                                artists.put(art);
+                            }
+                        }
+                    }
+                }
+            } catch (Exception ignored) {}
 
             HttpResp plResp = httpGet(
                 "https://www.googleapis.com/youtube/v3/playlists?part=snippet,contentDetails&mine=true&maxResults=50",
                 gHdr,
                 8000
             );
-            if (plResp.status == 401 || plResp.status == 403) {
-                return new ApiResult(401, "{\"error\":\"El permiso de Gmail / YouTube caducó. Vuelve a iniciar sesión con Google.\"}");
-            }
-            if (plResp.status >= 200 && plResp.status < 300 && plResp.body != null) {
+            if (plResp.status == 401) {
+                auth401Count++;
+            } else if (plResp.status == 403) {
+                errors.put("playlists: permiso youtube.readonly requerido");
+            } else if (plResp.status >= 200 && plResp.status < 300 && plResp.body != null) {
                 JSONObject plData = new JSONObject(plResp.body);
                 JSONArray items = plData.optJSONArray("items");
                 if (items != null) {
@@ -1460,7 +1535,7 @@ public final class MelodicNativeApi {
                             col.put("kind", "playlist");
                             col.put("id", id);
                             col.put("title", title);
-                            col.put("subtitle", count + " pistas");
+                            col.put("subtitle", count + " tracks");
                             col.put("cover", cover);
                             playlists.put(col);
                         }
@@ -1471,12 +1546,53 @@ public final class MelodicNativeApi {
             }
 
             try {
+                HttpResp subResp = httpGet(
+                    "https://www.googleapis.com/youtube/v3/subscriptions?part=snippet&mine=true&maxResults=50",
+                    gHdr,
+                    8000
+                );
+                if (subResp.status == 401) {
+                    auth401Count++;
+                } else if (subResp.status >= 200 && subResp.status < 300 && subResp.body != null) {
+                    JSONObject subData = new JSONObject(subResp.body);
+                    JSONArray items = subData.optJSONArray("items");
+                    if (items != null) {
+                        for (int i = 0; i < items.length(); i++) {
+                            JSONObject it = items.optJSONObject(i);
+                            if (it == null) continue;
+                            JSONObject sn = it.optJSONObject("snippet");
+                            JSONObject resId = sn != null ? sn.optJSONObject("resourceId") : null;
+                            String chId = resId != null ? resId.optString("channelId", "").trim() : "";
+                            String title = sn != null ? sn.optString("title", "").trim() : "";
+                            if (chId.isEmpty() || title.isEmpty() || seenArtists.contains(chId)) continue;
+                            seenArtists.add(chId);
+                            String cover = "";
+                            if (sn != null && sn.optJSONObject("thumbnails") != null) {
+                                JSONObject th = sn.optJSONObject("thumbnails");
+                                JSONObject best = th.optJSONObject("high") != null ? th.optJSONObject("high") : th.optJSONObject("medium");
+                                if (best != null) cover = best.optString("url", "");
+                            }
+                            JSONObject art = new JSONObject();
+                            art.put("kind", "artist");
+                            art.put("id", chId);
+                            art.put("title", title.replaceFirst("\\s*-\\s*Topic$", ""));
+                            art.put("subtitle", "YouTube Music");
+                            art.put("cover", cover);
+                            artists.put(art);
+                        }
+                    }
+                }
+            } catch (Exception ignored) {}
+
+            try {
                 HttpResp lkResp = httpGet(
                     "https://www.googleapis.com/youtube/v3/playlistItems?part=snippet,contentDetails&playlistId=LL&maxResults=50",
                     gHdr,
                     8000
                 );
-                if (lkResp.status >= 200 && lkResp.status < 300 && lkResp.body != null) {
+                if (lkResp.status == 401) {
+                    auth401Count++;
+                } else if (lkResp.status >= 200 && lkResp.status < 300 && lkResp.body != null) {
                     JSONObject lkData = new JSONObject(lkResp.body);
                     JSONArray items = lkData.optJSONArray("items");
                     if (items != null) {
@@ -1517,10 +1633,15 @@ public final class MelodicNativeApi {
                 }
             } catch (Exception ignored) {}
 
+            if (auth401Count >= 2 && myChannel == null && playlists.length() == 0 && artists.length() == 0 && songs.length() == 0) {
+                return new ApiResult(401, "{\"error\":\"El permiso de Gmail / YouTube caducó. Vuelve a iniciar sesión con Google.\"}");
+            }
+
             JSONObject out = new JSONObject();
             out.put("playlists", playlists);
-            out.put("artists", new JSONArray());
+            out.put("artists", artists);
             out.put("songs", songs);
+            if (myChannel != null) out.put("myChannel", myChannel);
             out.put("errors", errors);
             return new ApiResult(200, out.toString());
         } catch (Exception e) {
