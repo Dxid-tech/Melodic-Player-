@@ -1,15 +1,21 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
+  ArrowUpDown,
   Check,
   ChevronDown,
   ChevronRight,
+  ChevronsDownUp,
+  ChevronsUpDown,
   FilePlus2,
   FileText,
   Folder,
   FolderOpen,
   FolderPlus,
+  Home,
   Image as ImageIcon,
+  LayoutGrid,
+  ListTree,
   Loader2,
   Minus,
   RefreshCw,
@@ -26,6 +32,9 @@ export interface StagedLocalFileEntry {
   rootFolderName?: string;
   fileHandle?: FileSystemFileHandle;
 }
+
+type SortMode = 'name-asc' | 'name-desc' | 'count-desc';
+type ViewMode = 'tree' | 'grid';
 
 interface ExternalFolderPickerModalProps {
   open: boolean;
@@ -48,6 +57,7 @@ interface ExternalFolderPickerModalProps {
 interface FolderNode {
   key: string;
   name: string;
+  pathSegments: string[];
   depth: number;
   children: FolderNode[];
   childMap: Map<string, FolderNode>;
@@ -61,7 +71,6 @@ interface FolderNode {
   allTrackIds: string[];
   ownStagedIndices: number[];
   allStagedIndices: number[];
-  // All companion (non-audio) indices located in this folder
   ownCompanionIndices: number[];
 }
 
@@ -90,7 +99,7 @@ function getDirSegmentsFromPath(relativePath?: string, fallbackFolder?: string):
     .replace(/^\/+/, '');
   const parts = clean.split('/').filter(Boolean);
   if (parts.length > 1) {
-    parts.pop(); // strip file name
+    parts.pop();
     return parts;
   }
   if (fallbackFolder) {
@@ -103,10 +112,11 @@ function getDirSegmentsFromPath(relativePath?: string, fallbackFolder?: string):
   return ['Music'];
 }
 
-function createNode(key: string, name: string, depth: number): FolderNode {
+function createNode(key: string, name: string, pathSegments: string[], depth: number): FolderNode {
   return {
     key,
     name,
+    pathSegments,
     depth,
     children: [],
     childMap: new Map(),
@@ -122,6 +132,16 @@ function createNode(key: string, name: string, depth: number): FolderNode {
     allStagedIndices: [],
     ownCompanionIndices: [],
   };
+}
+
+function sortFolderList(nodes: FolderNode[], mode: SortMode): FolderNode[] {
+  return [...nodes].sort((a, b) => {
+    if (mode === 'count-desc' && b.totalAudioCount !== a.totalAudioCount) {
+      return b.totalAudioCount - a.totalAudioCount;
+    }
+    const cmp = a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' });
+    return mode === 'name-desc' ? -cmp : cmp;
+  });
 }
 
 function finalizeNode(node: FolderNode): void {
@@ -145,22 +165,38 @@ function finalizeNode(node: FolderNode): void {
 
 function collectAllFolderKeys(nodes: FolderNode[], out: string[] = []): string[] {
   for (const n of nodes) {
-    out.push(n.key);
+    if (n.children.length > 0) out.push(n.key);
     if (n.children.length) collectAllFolderKeys(n.children, out);
   }
   return out;
 }
 
-function filterTreeByQuery(nodes: FolderNode[], query: string): FolderNode[] {
-  if (!query) return nodes;
-  const out: FolderNode[] = [];
+function countAllNodes(nodes: FolderNode[]): number {
+  let count = 0;
   for (const n of nodes) {
+    count += 1 + countAllNodes(n.children);
+  }
+  return count;
+}
+
+function filterTreeByQuery(nodes: FolderNode[], query: string, mode: SortMode): FolderNode[] {
+  if (!query) {
+    return sortFolderList(nodes, mode).map((n) => ({
+      ...n,
+      children: filterTreeByQuery(n.children, '', mode),
+    }));
+  }
+  const out: FolderNode[] = [];
+  for (const n of sortFolderList(nodes, mode)) {
     const selfMatch = n.name.toLowerCase().includes(query) || n.key.toLowerCase().includes(query);
-    const matchingChildren = filterTreeByQuery(n.children, query);
+    const matchingChildren = filterTreeByQuery(n.children, query, mode);
     if (selfMatch || matchingChildren.length > 0) {
       out.push({
         ...n,
-        children: selfMatch && matchingChildren.length === 0 ? n.children : matchingChildren,
+        children:
+          selfMatch && matchingChildren.length === 0
+            ? filterTreeByQuery(n.children, '', mode)
+            : matchingChildren,
       });
     }
   }
@@ -208,6 +244,9 @@ export const ExternalFolderPickerModal: React.FC<ExternalFolderPickerModalProps>
   const [msPermissionDenied, setMsPermissionDenied] = useState(false);
   const [msTracks, setMsTracks] = useState<Track[]>([]);
   const [query, setQuery] = useState('');
+  const [viewMode, setViewMode] = useState<ViewMode>('tree');
+  const [sortMode, setSortMode] = useState<SortMode>('name-asc');
+  const [gridPath, setGridPath] = useState<string[]>([]);
   const [expandedKeys, setExpandedKeys] = useState<Set<string>>(() => new Set());
   const [selectedFolderKeys, setSelectedFolderKeys] = useState<Set<string>>(() => new Set());
   const lastModeRef = useRef<'staged' | 'mediastore' | null>(null);
@@ -243,16 +282,16 @@ export const ExternalFolderPickerModal: React.FC<ExternalFolderPickerModalProps>
   }, [open, isAndroidApk, stagedEntries.length, loadAndroidMediaStore]);
 
   const rootNodes = useMemo<FolderNode[]>(() => {
-    const virtualRoot = createNode('', '', -1);
+    const virtualRoot = createNode('', '', [], -1);
 
     const ensurePath = (segments: string[]): FolderNode => {
       let cur = virtualRoot;
-      let pathAcc = '';
+      const acc: string[] = [];
       segments.forEach((seg, idx) => {
-        pathAcc = pathAcc ? `${pathAcc}/${seg}` : seg;
+        acc.push(seg);
         let child = cur.childMap.get(seg);
         if (!child) {
-          child = createNode(pathAcc, seg, idx);
+          child = createNode(acc.join('/'), seg, [...acc], idx);
           cur.childMap.set(seg, child);
         }
         cur = child;
@@ -291,13 +330,15 @@ export const ExternalFolderPickerModal: React.FC<ExternalFolderPickerModalProps>
     return virtualRoot.children;
   }, [sourceMode, stagedEntries, msTracks]);
 
+  const totalFolderCount = useMemo(() => countAllNodes(rootNodes), [rootNodes]);
+
   const allDirectAudioKeys = useMemo(() => {
     const keys: string[] = [];
     for (const n of rootNodes) collectDirectAudioKeys(n, keys);
     return keys;
   }, [rootNodes]);
 
-  const allFolderKeys = useMemo(() => collectAllFolderKeys(rootNodes, []), [rootNodes]);
+  const expandableKeys = useMemo(() => collectAllFolderKeys(rootNodes, []), [rootNodes]);
 
   const nodeByKey = useMemo(() => {
     const map = new Map<string, FolderNode>();
@@ -311,7 +352,7 @@ export const ExternalFolderPickerModal: React.FC<ExternalFolderPickerModalProps>
     return map;
   }, [rootNodes]);
 
-  // Pre-select all folders by default when data arrives or switches source (Poweramp/AIMP convenience)
+  // Pre-select ALL folders & subfolders for one-tap massive import; start collapsed so hundreds of subfolders stay tidy
   useEffect(() => {
     if (!open) {
       lastModeRef.current = null;
@@ -320,14 +361,49 @@ export const ExternalFolderPickerModal: React.FC<ExternalFolderPickerModalProps>
     if (allDirectAudioKeys.length > 0 && lastModeRef.current !== sourceMode) {
       lastModeRef.current = sourceMode;
       setSelectedFolderKeys(new Set(allDirectAudioKeys));
-      setExpandedKeys(new Set(rootNodes.map((n) => n.key)));
+      setGridPath([]);
+      setExpandedKeys(new Set());
     }
-  }, [open, sourceMode, allDirectAudioKeys, rootNodes]);
+  }, [open, sourceMode, allDirectAudioKeys]);
 
-  const visibleNodes = useMemo(
-    () => filterTreeByQuery(rootNodes, query.trim().toLowerCase()),
-    [rootNodes, query]
+  const sortedTreeNodes = useMemo(
+    () => filterTreeByQuery(rootNodes, query.trim().toLowerCase(), sortMode),
+    [rootNodes, query, sortMode]
   );
+
+  // Resolve current directory for Grid/Explorer mode
+  const currentGridFolder = useMemo<FolderNode | null>(() => {
+    if (!gridPath.length) return null;
+    let list = rootNodes;
+    let hit: FolderNode | null = null;
+    for (const seg of gridPath) {
+      const next = list.find((n) => n.name === seg);
+      if (!next) return null;
+      hit = next;
+      list = next.children;
+    }
+    return hit;
+  }, [rootNodes, gridPath]);
+
+  const visibleGridNodes = useMemo<FolderNode[]>(() => {
+    const q = query.trim().toLowerCase();
+    if (q) {
+      // When searching in grid mode, flatten matching folders from anywhere so user finds any artist fast
+      const flat: FolderNode[] = [];
+      const walk = (nodes: FolderNode[]) => {
+        for (const n of nodes) {
+          if (n.name.toLowerCase().includes(q) || n.key.toLowerCase().includes(q)) {
+            flat.push(n);
+          }
+          walk(n.children);
+        }
+      };
+      walk(rootNodes);
+      return sortFolderList(flat, sortMode);
+    }
+    const base = currentGridFolder ? currentGridFolder.children : rootNodes;
+    return sortFolderList(base, sortMode);
+  }, [currentGridFolder, rootNodes, query, sortMode]);
 
   const selectedSummary = useMemo(() => {
     let folders = 0;
@@ -345,9 +421,16 @@ export const ExternalFolderPickerModal: React.FC<ExternalFolderPickerModalProps>
     return { folders, tracks, covers, lyrics };
   }, [selectedFolderKeys, nodeByKey]);
 
+  const totalAudioTracksAll = useMemo(
+    () => rootNodes.reduce((sum, n) => sum + n.totalAudioCount, 0),
+    [rootNodes]
+  );
+
   const allSelected =
     allDirectAudioKeys.length > 0 &&
     allDirectAudioKeys.every((k) => selectedFolderKeys.has(k));
+
+  const anyExpanded = expandedKeys.size > 0;
 
   const toggleAllFolders = () => {
     if (allSelected) {
@@ -366,13 +449,29 @@ export const ExternalFolderPickerModal: React.FC<ExternalFolderPickerModalProps>
     });
   };
 
-  const toggleExpandAll = () => {
-    if (expandedKeys.size >= allFolderKeys.length) {
-      setExpandedKeys(new Set(rootNodes.map((n) => n.key)));
-    } else {
-      setExpandedKeys(new Set(allFolderKeys));
-    }
+  const collapseAll = () => {
+    setExpandedKeys(new Set());
+    setGridPath([]);
   };
+
+  const expandAll = () => {
+    setExpandedKeys(new Set(expandableKeys));
+  };
+
+  const cycleSort = () => {
+    setSortMode((prev) =>
+      prev === 'name-asc' ? 'name-desc' : prev === 'name-desc' ? 'count-desc' : 'name-asc'
+    );
+  };
+
+  const sortLabel =
+    sortMode === 'name-asc'
+      ? 'A–Z'
+      : sortMode === 'name-desc'
+      ? 'Z–A'
+      : es
+      ? 'Más'
+      : 'Top';
 
   const toggleNodeSelection = (node: FolderNode) => {
     const leafKeys: string[] = [];
@@ -390,21 +489,19 @@ export const ExternalFolderPickerModal: React.FC<ExternalFolderPickerModalProps>
     });
   };
 
-  const handleConfirmImport = () => {
+  const runImportForKeys = (keysToImport: Set<string>) => {
     if (sourceMode === 'staged') {
       const chosenIndices = new Set<number>();
-      for (const key of selectedFolderKeys) {
+      for (const key of keysToImport) {
         const node = nodeByKey.get(key);
         if (!node) continue;
         node.ownStagedIndices.forEach((idx) => chosenIndices.add(idx));
-        // Always bring along companion covers & lyrics from selected folders
         node.ownCompanionIndices.forEach((idx) => chosenIndices.add(idx));
       }
-      // Also keep top-level companion images/lyrics if any exist (shared album cover/folder art)
       stagedEntries.forEach((entry, idx) => {
         if ((isImageEntry(entry.file) || isLyricsEntry(entry.file)) && !chosenIndices.has(idx)) {
           const segs = getDirSegmentsFromPath(entry.relativePath, entry.rootFolderName);
-          if (segs.length === 1 && selectedFolderKeys.size > 0) {
+          if (segs.length === 1 && keysToImport.size > 0) {
             chosenIndices.add(idx);
           }
         }
@@ -419,7 +516,7 @@ export const ExternalFolderPickerModal: React.FC<ExternalFolderPickerModalProps>
     }
 
     const chosenTrackIds = new Set<string>();
-    for (const key of selectedFolderKeys) {
+    for (const key of keysToImport) {
       const node = nodeByKey.get(key);
       if (!node) continue;
       node.ownTrackIds.forEach((id) => chosenTrackIds.add(id));
@@ -430,16 +527,20 @@ export const ExternalFolderPickerModal: React.FC<ExternalFolderPickerModalProps>
     onImportMediaStoreTracks(chosenTracks);
   };
 
-  const renderNode = (node: FolderNode): React.ReactNode => {
+  const handleConfirmImport = () => {
+    runImportForKeys(selectedFolderKeys);
+  };
+
+  const renderTreeNode = (node: FolderNode): React.ReactNode => {
     const hasChildren = node.children.length > 0;
     const isExpanded = expandedKeys.has(node.key) || query.trim().length > 0;
     const checkState = getFolderCheckState(node, selectedFolderKeys);
-    const padLeft = 10 + Math.min(node.depth, 5) * 18;
+    const padLeft = 8 + Math.min(node.depth, 5) * 16;
 
     return (
       <div key={node.key}>
         <div
-          className="flex items-center gap-2 pr-3 py-2.5 rounded-xl hover:bg-white/[0.06] active:bg-white/[0.09] transition select-none"
+          className="flex items-center gap-1.5 pr-2.5 py-2 rounded-xl hover:bg-white/[0.06] active:bg-white/[0.09] transition select-none"
           style={{ paddingLeft: `${padLeft}px` }}
         >
           <button
@@ -462,7 +563,7 @@ export const ExternalFolderPickerModal: React.FC<ExternalFolderPickerModalProps>
           <button
             type="button"
             onClick={() => toggleNodeSelection(node)}
-            className="flex items-center gap-2.5 min-w-0 flex-1 text-left"
+            className="flex items-center gap-2 min-w-0 flex-1 text-left"
           >
             <span
               className="w-5 h-5 rounded-md flex items-center justify-center border shrink-0 transition"
@@ -480,24 +581,26 @@ export const ExternalFolderPickerModal: React.FC<ExternalFolderPickerModalProps>
             </span>
 
             {hasChildren && isExpanded ? (
-              <FolderOpen className="w-4.5 h-4.5 shrink-0" style={{ color: accentColor }} />
+              <FolderOpen className="w-4 h-4 shrink-0" style={{ color: accentColor }} />
             ) : (
-              <Folder className="w-4.5 h-4.5 shrink-0 text-zinc-400" />
+              <Folder className="w-4 h-4 shrink-0 text-zinc-400" />
             )}
 
             <div className="min-w-0 flex-1">
               <p className="text-sm font-medium text-white truncate">{node.name}</p>
-              {node.depth > 0 && (
-                <p className="text-[10px] text-zinc-500 truncate">{node.key}</p>
+              {hasChildren && !isExpanded && (
+                <p className="text-[10px] text-zinc-500 truncate">
+                  {node.children.length} {es ? 'subcarpetas' : 'subfolders'}
+                </p>
               )}
             </div>
           </button>
 
-          <div className="flex items-center gap-1.5 shrink-0">
+          <div className="flex items-center gap-1 shrink-0">
             {node.totalCoverCount > 0 && (
               <span
                 title={es ? 'Portadas detectadas' : 'Detected covers'}
-                className="inline-flex items-center gap-0.5 text-[10px] text-emerald-300 bg-emerald-500/10 border border-emerald-500/20 rounded-md px-1.5 py-0.5"
+                className="inline-flex items-center gap-0.5 text-[10px] text-emerald-300 bg-emerald-500/10 border border-emerald-500/20 rounded-md px-1 py-0.5"
               >
                 <ImageIcon className="w-2.5 h-2.5" />
                 {node.totalCoverCount}
@@ -506,7 +609,7 @@ export const ExternalFolderPickerModal: React.FC<ExternalFolderPickerModalProps>
             {node.totalLyricsCount > 0 && (
               <span
                 title={es ? 'Letras externas detectadas' : 'Detected lyrics'}
-                className="inline-flex items-center gap-0.5 text-[10px] text-sky-300 bg-sky-500/10 border border-sky-500/20 rounded-md px-1.5 py-0.5"
+                className="inline-flex items-center gap-0.5 text-[10px] text-sky-300 bg-sky-500/10 border border-sky-500/20 rounded-md px-1 py-0.5"
               >
                 <FileText className="w-2.5 h-2.5" />
                 {node.totalLyricsCount}
@@ -520,7 +623,7 @@ export const ExternalFolderPickerModal: React.FC<ExternalFolderPickerModalProps>
 
         {hasChildren && isExpanded && (
           <div className="border-l border-white/[0.07] ml-5">
-            {node.children.map((child) => renderNode(child))}
+            {node.children.map((child) => renderTreeNode(child))}
           </div>
         )}
       </div>
@@ -536,48 +639,91 @@ export const ExternalFolderPickerModal: React.FC<ExternalFolderPickerModalProps>
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className="w-full sm:max-w-lg max-h-[88vh] flex flex-col rounded-t-3xl sm:rounded-3xl bg-zinc-950 border border-white/12 shadow-2xl overflow-hidden">
+      <div className="w-full sm:max-w-xl max-h-[90vh] flex flex-col rounded-t-3xl sm:rounded-3xl bg-zinc-950 border border-white/12 shadow-2xl overflow-hidden">
         {/* Header */}
-        <div className="flex items-center justify-between gap-3 px-5 pt-4 pb-3 border-b border-white/[0.08]">
+        <div className="flex items-center justify-between gap-3 px-4 pt-4 pb-3 border-b border-white/[0.08]">
           <div className="min-w-0">
             <h2 className="text-base font-bold text-white truncate">
               {es ? 'Carpetas y subcarpetas' : 'Folders & subfolders'}
             </h2>
-            <p className="text-xs text-zinc-400 truncate mt-0.5">
+            <p className="text-[11px] text-zinc-400 truncate mt-0.5">
               {sourceMode === 'staged' && stagedFolderMeta?.name
-                ? stagedFolderMeta.name
+                ? `${stagedFolderMeta.name} · ${totalFolderCount} ${es ? 'carpetas' : 'folders'}`
                 : isAndroidApk
                 ? es
-                  ? 'MediaStore + metadatos ID3, portadas y letras'
-                  : 'MediaStore + ID3 tags, covers & lyrics'
+                  ? `MediaStore · ${totalFolderCount} carpetas · ${totalAudioTracksAll} temas`
+                  : `MediaStore · ${totalFolderCount} folders · ${totalAudioTracksAll} tracks`
                 : es
-                ? 'Selecciona carpetas externas para importar'
-                : 'Select external folders to import'}
+                ? 'Importación masiva de carpetas externas'
+                : 'Bulk import external folders'}
             </p>
           </div>
-          <button
-            type="button"
-            onClick={onClose}
-            aria-label={es ? 'Cerrar' : 'Close'}
-            className="w-9 h-9 rounded-full bg-white/[0.07] hover:bg-white/[0.12] flex items-center justify-center text-zinc-300 shrink-0"
-          >
-            <X className="w-4.5 h-4.5" />
-          </button>
+          <div className="flex items-center gap-1.5 shrink-0">
+            <div className="inline-flex rounded-xl bg-white/[0.06] p-0.5 border border-white/[0.08]">
+              <button
+                type="button"
+                onClick={() => setViewMode('tree')}
+                title={es ? 'Vista árbol' : 'Tree view'}
+                className={`w-8 h-7 rounded-lg flex items-center justify-center transition ${
+                  viewMode === 'tree' ? 'bg-white/15 text-white' : 'text-zinc-400 hover:text-white'
+                }`}
+              >
+                <ListTree className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => setViewMode('grid')}
+                title={es ? 'Vista cuadrícula' : 'Grid view'}
+                className={`w-8 h-7 rounded-lg flex items-center justify-center transition ${
+                  viewMode === 'grid' ? 'bg-white/15 text-white' : 'text-zinc-400 hover:text-white'
+                }`}
+              >
+                <LayoutGrid className="w-3.5 h-3.5" />
+              </button>
+            </div>
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label={es ? 'Cerrar' : 'Close'}
+              className="w-8 h-8 rounded-full bg-white/[0.07] hover:bg-white/[0.12] flex items-center justify-center text-zinc-300 shrink-0"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
         </div>
 
         {/* Toolbar */}
-        <div className="px-4 py-3 space-y-2.5 border-b border-white/[0.06] bg-zinc-900/50">
-          <div className="flex items-center gap-2">
+        <div className="px-3.5 py-2.5 space-y-2 border-b border-white/[0.06] bg-zinc-900/50">
+          <div className="flex items-center gap-1.5">
             <div className="relative flex-1">
-              <Search className="w-4 h-4 text-zinc-500 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <Search className="w-3.5 h-3.5 text-zinc-500 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
               <input
                 type="text"
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
-                placeholder={es ? 'Buscar carpeta o subcarpeta…' : 'Search folder or subfolder…'}
-                className="w-full h-9 pl-9 pr-3 rounded-xl bg-black/50 border border-white/10 text-sm text-white placeholder:text-zinc-500 focus:outline-none focus:border-white/25"
+                placeholder={es ? 'Buscar artista o subcarpeta…' : 'Search artist or subfolder…'}
+                className="w-full h-9 pl-8.5 pr-8 rounded-xl bg-black/50 border border-white/10 text-xs sm:text-sm text-white placeholder:text-zinc-500 focus:outline-none focus:border-white/25"
               />
+              {query && (
+                <button
+                  type="button"
+                  onClick={() => setQuery('')}
+                  className="w-6 h-6 rounded-full flex items-center justify-center text-zinc-400 hover:text-white absolute right-1.5 top-1/2 -translate-y-1/2"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              )}
             </div>
+
+            <button
+              type="button"
+              onClick={cycleSort}
+              title={es ? 'Ordenar carpetas' : 'Sort folders'}
+              className="h-9 px-2.5 rounded-xl bg-white/[0.07] hover:bg-white/[0.12] inline-flex items-center gap-1 text-[11px] font-semibold text-zinc-200 shrink-0"
+            >
+              <ArrowUpDown className="w-3.5 h-3.5 text-zinc-400" />
+              <span>{sortLabel}</span>
+            </button>
 
             {isAndroidApk && stagedEntries.length === 0 && (
               <button
@@ -587,7 +733,7 @@ export const ExternalFolderPickerModal: React.FC<ExternalFolderPickerModalProps>
                 title={es ? 'Reescanear dispositivo' : 'Rescan device'}
                 className="h-9 w-9 rounded-xl bg-white/[0.07] hover:bg-white/[0.12] flex items-center justify-center text-zinc-200 disabled:opacity-50 shrink-0"
               >
-                <RefreshCw className={`w-4 h-4 ${msLoading ? 'animate-spin' : ''}`} />
+                <RefreshCw className={`w-3.5 h-3.5 ${msLoading ? 'animate-spin' : ''}`} />
               </button>
             )}
 
@@ -595,69 +741,117 @@ export const ExternalFolderPickerModal: React.FC<ExternalFolderPickerModalProps>
               <button
                 type="button"
                 onClick={onClearStaged}
-                className="h-9 px-2.5 rounded-xl bg-white/[0.07] hover:bg-white/[0.12] text-xs font-medium text-zinc-200 shrink-0"
+                className="h-9 px-2.5 rounded-xl bg-white/[0.07] hover:bg-white/[0.12] text-[11px] font-medium text-zinc-200 shrink-0"
               >
                 {es ? 'Teléfono' : 'Device'}
               </button>
             )}
           </div>
 
-          <div className="flex items-center justify-between gap-2">
-            <button
-              type="button"
-              onClick={toggleAllFolders}
-              disabled={allDirectAudioKeys.length === 0}
-              className="inline-flex items-center gap-2 h-8 px-3 rounded-xl bg-white/[0.08] hover:bg-white/[0.14] text-xs font-semibold text-white disabled:opacity-40 transition"
-            >
-              <span
-                className="w-4 h-4 rounded flex items-center justify-center border"
-                style={
-                  allSelected
-                    ? { backgroundColor: accentColor, borderColor: accentColor }
-                    : { backgroundColor: 'transparent', borderColor: 'rgba(255,255,255,0.3)' }
-                }
+          <div className="flex flex-wrap items-center justify-between gap-1.5">
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={toggleAllFolders}
+                disabled={allDirectAudioKeys.length === 0}
+                className="inline-flex items-center gap-1.5 h-8 px-2.5 rounded-xl bg-white/[0.09] hover:bg-white/[0.15] text-xs font-semibold text-white disabled:opacity-40 transition"
               >
-                {allSelected && <Check className="w-3 h-3 text-black stroke-[3]" />}
-              </span>
-              <span>
-                {allSelected
-                  ? es
-                    ? 'Ninguna'
-                    : 'Clear all'
-                  : es
-                  ? 'Todas'
-                  : 'Select all'}
-              </span>
-            </button>
+                <span
+                  className="w-4 h-4 rounded flex items-center justify-center border"
+                  style={
+                    allSelected
+                      ? { backgroundColor: accentColor, borderColor: accentColor }
+                      : { backgroundColor: 'transparent', borderColor: 'rgba(255,255,255,0.3)' }
+                  }
+                >
+                  {allSelected && <Check className="w-3 h-3 text-black stroke-[3]" />}
+                </span>
+                <span>
+                  {allSelected
+                    ? es
+                      ? 'Ninguna'
+                      : 'None'
+                    : es
+                    ? 'Todas'
+                    : 'All'}
+                </span>
+              </button>
 
-            <div className="flex items-center gap-2 min-w-0">
-              <span className="text-[11px] text-zinc-400 truncate font-mono-tabular">
-                {selectedSummary.folders} {es ? 'carp.' : 'dir'} · {selectedSummary.tracks}{' '}
-                {es ? 'temas' : 'tracks'}
-                {selectedSummary.covers > 0 ? ` · ${selectedSummary.covers} img` : ''}
-                {selectedSummary.lyrics > 0 ? ` · ${selectedSummary.lyrics} lrc` : ''}
-              </span>
-              {allFolderKeys.length > 1 && (
+              {(expandableKeys.length > 0 || gridPath.length > 0) && (
                 <button
                   type="button"
-                  onClick={toggleExpandAll}
-                  className="text-[11px] font-medium text-zinc-300 hover:text-white underline underline-offset-2 shrink-0"
+                  onClick={() =>
+                    viewMode === 'grid'
+                      ? collapseAll()
+                      : anyExpanded
+                      ? collapseAll()
+                      : expandAll()
+                  }
+                  className="inline-flex items-center gap-1 h-8 px-2.5 rounded-xl bg-white/[0.06] hover:bg-white/[0.12] text-[11px] font-medium text-zinc-200 transition"
                 >
-                  {expandedKeys.size >= allFolderKeys.length
-                    ? es
-                      ? 'Contraer'
-                      : 'Collapse'
-                    : es
-                    ? 'Expandir'
-                    : 'Expand'}
+                  {viewMode === 'grid' || anyExpanded ? (
+                    <>
+                      <ChevronsDownUp className="w-3.5 h-3.5 text-zinc-300" />
+                      <span>{es ? 'Contraer todo' : 'Collapse all'}</span>
+                    </>
+                  ) : (
+                    <>
+                      <ChevronsUpDown className="w-3.5 h-3.5 text-zinc-300" />
+                      <span>{es ? 'Expandir todo' : 'Expand all'}</span>
+                    </>
+                  )}
                 </button>
               )}
             </div>
+
+            <span className="text-[11px] text-zinc-400 font-mono-tabular truncate">
+              {selectedSummary.folders} {es ? 'carp.' : 'dir'} · {selectedSummary.tracks}{' '}
+              {es ? 'temas' : 'tracks'}
+              {selectedSummary.covers > 0 ? ` · ${selectedSummary.covers} img` : ''}
+              {selectedSummary.lyrics > 0 ? ` · ${selectedSummary.lyrics} lrc` : ''}
+            </span>
           </div>
+
+          {/* Breadcrumb path for Grid / Explorer mode */}
+          {viewMode === 'grid' && rootNodes.length > 0 && !query.trim() && (
+            <div className="flex items-center gap-1 overflow-x-auto pb-0.5 text-[11px] no-scrollbar">
+              <button
+                type="button"
+                onClick={() => setGridPath([])}
+                className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg shrink-0 transition ${
+                  gridPath.length === 0
+                    ? 'bg-white/15 text-white font-semibold'
+                    : 'bg-white/[0.05] text-zinc-400 hover:text-white'
+                }`}
+              >
+                <Home className="w-3 h-3" />
+                <span>{es ? 'Raíz' : 'Root'}</span>
+              </button>
+              {gridPath.map((seg, i) => {
+                const isLast = i === gridPath.length - 1;
+                return (
+                  <React.Fragment key={`${i}_${seg}`}>
+                    <ChevronRight className="w-3 h-3 text-zinc-600 shrink-0" />
+                    <button
+                      type="button"
+                      onClick={() => setGridPath(gridPath.slice(0, i + 1))}
+                      className={`px-2 py-1 rounded-lg shrink-0 max-w-[140px] truncate transition ${
+                        isLast
+                          ? 'bg-white/15 text-white font-semibold'
+                          : 'bg-white/[0.05] text-zinc-400 hover:text-white'
+                      }`}
+                    >
+                      {seg}
+                    </button>
+                  </React.Fragment>
+                );
+              })}
+            </div>
+          )}
         </div>
 
-        {/* Tree Body */}
-        <div className="flex-1 overflow-y-auto px-2 py-2 min-h-[220px]">
+        {/* Body */}
+        <div className="flex-1 overflow-y-auto px-2.5 py-2 min-h-[240px]">
           {msLoading ? (
             <div className="flex flex-col items-center justify-center py-14 gap-3 text-center px-6">
               <Loader2 className="w-6 h-6 animate-spin" style={{ color: accentColor }} />
@@ -666,8 +860,8 @@ export const ExternalFolderPickerModal: React.FC<ExternalFolderPickerModalProps>
               </p>
               <p className="text-xs text-zinc-500">
                 {es
-                  ? 'Analizando MediaStore, ID3 y rutas de subcarpetas'
-                  : 'Scanning MediaStore, ID3 and subfolder paths'}
+                  ? 'Agrupando todas las carpetas y subcarpetas en un solo árbol'
+                  : 'Grouping all folders and subfolders into one tree'}
               </p>
             </div>
           ) : msPermissionDenied && sourceMode === 'mediastore' ? (
@@ -678,8 +872,8 @@ export const ExternalFolderPickerModal: React.FC<ExternalFolderPickerModalProps>
               </p>
               <p className="text-xs text-zinc-400">
                 {es
-                  ? 'Concede acceso al almacenamiento para listar tus carpetas o añade archivos manualmente.'
-                  : 'Grant storage access to browse your folders or add files manually.'}
+                  ? 'Concede acceso al almacenamiento para listar todas tus carpetas y subcarpetas.'
+                  : 'Grant storage access to list all your folders and subfolders.'}
               </p>
               <button
                 type="button"
@@ -690,7 +884,7 @@ export const ExternalFolderPickerModal: React.FC<ExternalFolderPickerModalProps>
                 {es ? 'Reintentar permiso' : 'Retry permission'}
               </button>
             </div>
-          ) : visibleNodes.length === 0 ? (
+          ) : (viewMode === 'tree' ? sortedTreeNodes : visibleGridNodes).length === 0 ? (
             <div className="flex flex-col items-center justify-center py-12 gap-3 text-center px-6">
               <FolderOpen className="w-10 h-10 text-zinc-600" />
               <p className="text-sm font-semibold text-white">
@@ -699,17 +893,17 @@ export const ExternalFolderPickerModal: React.FC<ExternalFolderPickerModalProps>
                     ? 'Sin carpetas coincidentes'
                     : 'No matching folders'
                   : es
-                  ? 'Elige una carpeta externa'
-                  : 'Choose an external folder'}
+                  ? 'Elige una carpeta raíz externa'
+                  : 'Choose an external root folder'}
               </p>
               <p className="text-xs text-zinc-400 max-w-xs">
                 {query.trim()
                   ? es
-                    ? 'Prueba con otro nombre de carpeta.'
-                    : 'Try another folder name.'
+                    ? 'Prueba con otro nombre de carpeta o artista.'
+                    : 'Try another folder or artist name.'
                   : es
-                  ? 'Soporta MP3, FLAC, M4A, OGG, WAV, metadatos ID3, portadas (cover.jpg) y letras externas (.lrc / .txt).'
-                  : 'Supports MP3, FLAC, M4A, OGG, WAV, ID3 tags, folder covers (cover.jpg) and sidecar lyrics (.lrc / .txt).'}
+                  ? 'Al elegir una carpeta (ej. Vkontakte o Mis artistas), Melodic carga todas sus subcarpetas, portadas y letras en un solo paso.'
+                  : 'Pick a parent folder to load all its subfolders, covers and lyrics in one step.'}
               </p>
               {!query.trim() && (
                 <div className="flex items-center gap-2 mt-1">
@@ -733,13 +927,80 @@ export const ExternalFolderPickerModal: React.FC<ExternalFolderPickerModalProps>
                 </div>
               )}
             </div>
+          ) : viewMode === 'grid' ? (
+            <div className="grid grid-cols-2 gap-2 p-0.5">
+              {visibleGridNodes.map((node) => {
+                const hasChildren = node.children.length > 0;
+                const checkState = getFolderCheckState(node, selectedFolderKeys);
+                const isSelected = checkState !== 'unchecked';
+                return (
+                  <div
+                    key={node.key}
+                    className={`rounded-xl border transition overflow-hidden flex items-center gap-2 px-2.5 py-2.5 ${
+                      isSelected
+                        ? 'bg-zinc-900 border-white/25'
+                        : 'bg-zinc-900/50 border-white/[0.08]'
+                    }`}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => toggleNodeSelection(node)}
+                      aria-label={node.name}
+                      className="w-5 h-5 rounded-md flex items-center justify-center border shrink-0 transition"
+                      style={
+                        isSelected
+                          ? { backgroundColor: accentColor, borderColor: accentColor }
+                          : { backgroundColor: 'transparent', borderColor: 'rgba(255,255,255,0.28)' }
+                      }
+                    >
+                      {checkState === 'checked' ? (
+                        <Check className="w-3.5 h-3.5 text-black stroke-[3]" />
+                      ) : checkState === 'indeterminate' ? (
+                        <Minus className="w-3.5 h-3.5 text-black stroke-[3]" />
+                      ) : null}
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (hasChildren) {
+                          setQuery('');
+                          setGridPath(node.pathSegments);
+                        } else {
+                          toggleNodeSelection(node);
+                        }
+                      }}
+                      className="flex items-center gap-2 min-w-0 flex-1 text-left"
+                    >
+                      <Folder
+                        className="w-4 h-4 shrink-0"
+                        style={hasChildren ? { color: accentColor } : { color: '#a1a1aa' }}
+                      />
+                      <div className="min-w-0 flex-1">
+                        <p className="text-xs font-medium text-white truncate">{node.name}</p>
+                        <p className="text-[10px] text-zinc-500 truncate font-mono-tabular">
+                          {node.totalAudioCount}
+                          {hasChildren
+                            ? ` · ${node.children.length} ${es ? 'sub.' : 'sub'}`
+                            : ''}
+                          {node.totalLyricsCount > 0 ? ` · ${node.totalLyricsCount} lrc` : ''}
+                        </p>
+                      </div>
+                      {hasChildren && (
+                        <ChevronRight className="w-3.5 h-3.5 text-zinc-500 shrink-0" />
+                      )}
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
           ) : (
-            <div className="space-y-0.5">{visibleNodes.map((n) => renderNode(n))}</div>
+            <div className="space-y-0.5">{sortedTreeNodes.map((n) => renderTreeNode(n))}</div>
           )}
         </div>
 
         {/* Footer Actions */}
-        <div className="px-4 pt-3 pb-[max(1rem,env(safe-area-inset-bottom))] border-t border-white/[0.08] bg-zinc-900/70 space-y-2.5">
+        <div className="px-4 pt-3 pb-[max(1rem,env(safe-area-inset-bottom))] border-t border-white/[0.08] bg-zinc-900/70 space-y-2">
           <div className="flex items-center gap-2">
             <button
               type="button"
@@ -766,7 +1027,11 @@ export const ExternalFolderPickerModal: React.FC<ExternalFolderPickerModalProps>
             className="w-full h-11 rounded-2xl text-sm font-bold text-black disabled:opacity-40 disabled:cursor-not-allowed transition active:scale-[0.99]"
             style={{ backgroundColor: accentColor }}
           >
-            {es
+            {allSelected && totalAudioTracksAll > 0
+              ? es
+                ? `Importar todo en segundo plano (${selectedSummary.tracks})`
+                : `Bulk import all in background (${selectedSummary.tracks})`
+              : es
               ? `Importar en segundo plano (${selectedSummary.tracks})`
               : `Import in background (${selectedSummary.tracks})`}
           </button>

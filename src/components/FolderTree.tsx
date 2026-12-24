@@ -1,5 +1,18 @@
 import React, { useMemo, useState } from 'react';
-import { CheckSquare, ChevronRight, Folder, FolderOpen, Home, Square, Trash2, X } from 'lucide-react';
+import {
+  ArrowUpDown,
+  CheckSquare,
+  ChevronRight,
+  ChevronsDownUp,
+  Folder,
+  FolderOpen,
+  Home,
+  LayoutGrid,
+  List,
+  Square,
+  Trash2,
+  X,
+} from 'lucide-react';
 import type { CollectionDetailTarget } from './CollectionDetailView';
 import type { Track } from '../types';
 
@@ -47,6 +60,8 @@ export const FolderTree: React.FC<FolderTreeProps> = ({
   const [selectMode, setSelectMode] = useState(false);
   const [selectedKeys, setSelectedKeys] = useState<Set<string>>(() => new Set());
   const [confirmBulk, setConfirmBulk] = useState(false);
+  const [viewMode, setViewMode] = useState<'list' | 'grid'>('grid');
+  const [sortMode, setSortMode] = useState<'name-asc' | 'name-desc' | 'count-desc'>('name-asc');
 
   const root = useMemo(() => {
     const r = newNode('', []);
@@ -77,9 +92,22 @@ export const FolderTree: React.FC<FolderTreeProps> = ({
     current = next;
   }
 
-  const children = [...current.children.values()].sort((a, b) =>
-    a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' })
-  );
+  const children = [...current.children.values()].sort((a, b) => {
+    if (sortMode === 'count-desc' && b.total.length !== a.total.length) {
+      return b.total.length - a.total.length;
+    }
+    const cmp = a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' });
+    return sortMode === 'name-desc' ? -cmp : cmp;
+  });
+
+  const cycleSort = () => {
+    setSortMode((prev) =>
+      prev === 'name-asc' ? 'name-desc' : prev === 'name-desc' ? 'count-desc' : 'name-asc'
+    );
+  };
+
+  const sortLabel =
+    sortMode === 'name-asc' ? 'A–Z' : sortMode === 'name-desc' ? 'Z–A' : es ? 'Más' : 'Top';
 
   const allSelected =
     children.length > 0 && children.every((c) => selectedKeys.has(c.path.join('/')));
@@ -130,7 +158,52 @@ export const FolderTree: React.FC<FolderTreeProps> = ({
           {es ? 'Carpetas indexadas' : 'Indexed folders'}
         </h3>
         {children.length > 0 && (
-          <div className="flex items-center gap-1.5">
+          <div className="flex flex-wrap items-center gap-1.5">
+            {path.length > 0 && (
+              <button
+                type="button"
+                onClick={() => {
+                  setPath([]);
+                  setConfirmKey(null);
+                  exitSelect();
+                }}
+                className="min-h-[32px] px-2.5 rounded-full bg-white/10 hover:bg-white/15 border border-white/10 text-[11px] font-semibold text-zinc-200 inline-flex items-center gap-1"
+              >
+                <ChevronsDownUp className="w-3.5 h-3.5" />
+                <span>{es ? 'Contraer' : 'Collapse'}</span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={cycleSort}
+              title={es ? 'Ordenar' : 'Sort'}
+              className="min-h-[32px] px-2.5 rounded-full bg-white/10 hover:bg-white/15 border border-white/10 text-[11px] font-semibold text-zinc-200 inline-flex items-center gap-1"
+            >
+              <ArrowUpDown className="w-3 h-3" />
+              <span>{sortLabel}</span>
+            </button>
+            <div className="inline-flex rounded-full bg-white/10 border border-white/10 p-0.5">
+              <button
+                type="button"
+                onClick={() => setViewMode('grid')}
+                aria-label={es ? 'Vista cuadrícula' : 'Grid view'}
+                className={`w-7 h-7 rounded-full flex items-center justify-center ${
+                  viewMode === 'grid' ? 'bg-white/20 text-white' : 'text-zinc-400'
+                }`}
+              >
+                <LayoutGrid className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => setViewMode('list')}
+                aria-label={es ? 'Vista lista' : 'List view'}
+                className={`w-7 h-7 rounded-full flex items-center justify-center ${
+                  viewMode === 'list' ? 'bg-white/20 text-white' : 'text-zinc-400'
+                }`}
+              >
+                <List className="w-3.5 h-3.5" />
+              </button>
+            </div>
             {selectMode ? (
               <>
                 <button
@@ -235,11 +308,64 @@ export const FolderTree: React.FC<FolderTreeProps> = ({
         ))}
       </div>
 
-      <div className="space-y-2">
+      <div className={viewMode === 'grid' ? 'grid grid-cols-2 gap-2' : 'space-y-2'}>
         {children.map((child) => {
           const key = child.path.join('/');
           const checked = selectedKeys.has(key);
           const isConfirming = confirmKey === key;
+
+          if (viewMode === 'grid') {
+            return (
+              <div
+                key={key}
+                className={`rounded-xl border px-3 py-2.5 flex items-center gap-2 transition-colors ${
+                  checked
+                    ? 'bg-rose-500/12 border-rose-500/40'
+                    : 'bg-zinc-900/75 border-white/10 hover:border-white/20'
+                }`}
+              >
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (selectMode) {
+                      toggleSelect(key);
+                    } else if (child.children.size > 0) {
+                      setPath(child.path);
+                    } else {
+                      onOpenCollection({ kind: 'folder', title: child.name, tracks: child.total });
+                    }
+                  }}
+                  className="flex items-center gap-2.5 min-w-0 flex-1 text-left"
+                >
+                  {selectMode ? (
+                    <span className="shrink-0 text-rose-400">
+                      {checked ? (
+                        <CheckSquare className="w-4 h-4" />
+                      ) : (
+                        <Square className="w-4 h-4 text-zinc-500" />
+                      )}
+                    </span>
+                  ) : (
+                    <Folder
+                      className="w-5 h-5 shrink-0"
+                      style={{
+                        color: child.children.size > 0 ? accentColor : '#a1a1aa',
+                        fill: child.children.size > 0 ? `${accentColor}33` : 'rgba(161,161,170,0.25)',
+                      }}
+                    />
+                  )}
+                  <div className="min-w-0 flex-1">
+                    <p className="text-xs font-semibold text-white truncate">{child.name}</p>
+                    <p className="text-[10px] text-zinc-400 truncate font-mono-tabular">
+                      {child.total.length}
+                      {child.children.size > 0 ? ` · ${child.children.size} sub.` : ''}
+                    </p>
+                  </div>
+                </button>
+              </div>
+            );
+          }
+
           return (
             <div
               key={key}
@@ -329,6 +455,9 @@ export const FolderTree: React.FC<FolderTreeProps> = ({
             </div>
           );
         })}
+      </div>
+
+      <div className="space-y-2">
 
         {current.own.length > 0 && (
           <button
