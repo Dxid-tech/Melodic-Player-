@@ -216,6 +216,14 @@ public class MelodicLoopbackServer {
                 handleLocalLyrics(out, params, headOnly);
             } else if ("/local-meta".equals(path)) {
                 handleLocalMeta(out, params, headOnly);
+            } else if ("/saf-media".equals(path)) {
+                handleSafMedia(out, params, headers, headOnly);
+            } else if ("/saf-art".equals(path)) {
+                handleSafArt(out, params, headOnly);
+            } else if ("/saf-lyrics".equals(path)) {
+                handleSafLyrics(out, params, headOnly);
+            } else if ("/saf-meta".equals(path)) {
+                handleSafMeta(out, params, headOnly);
             } else if ("/proxy".equals(path)) {
                 handleRemoteProxy(out, params, headers, headOnly);
             } else if ("/auth-bridge".equals(path) || "/".equals(path)) {
@@ -737,6 +745,250 @@ public class MelodicLoopbackServer {
     private static String sanitizeHeaderValue(String value) {
         if (value == null) return "";
         return value.replace('\r', ' ').replace('\n', ' ').replaceAll("[^\\x20-\\x7E]", "_");
+    }
+
+    private static Uri parseSafeContentUri(String rawUri) {
+        if (rawUri == null || rawUri.trim().isEmpty()) return null;
+        try {
+            Uri uri = Uri.parse(rawUri.trim());
+            if (!"content".equalsIgnoreCase(uri.getScheme())) return null;
+            return uri;
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    private void handleSafMedia(
+        OutputStream out,
+        Map<String, String> params,
+        Map<String, String> reqHeaders,
+        boolean headOnly
+    ) throws IOException {
+        Uri contentUri = parseSafeContentUri(params.get("uri"));
+        if (contentUri == null) {
+            sendSimpleResponse(out, 400, "Bad Request", "text/plain", "Invalid content uri".getBytes(StandardCharsets.UTF_8));
+            return;
+        }
+
+        ContentResolver resolver = appContext.getContentResolver();
+        String mimeType = resolver.getType(contentUri);
+        if (mimeType == null || mimeType.trim().isEmpty()) {
+            mimeType = "application/octet-stream";
+        }
+
+        AssetFileDescriptor afd = null;
+        try {
+            afd = resolver.openAssetFileDescriptor(contentUri, "r");
+        } catch (Exception ignored) {}
+
+        if (afd == null) {
+            sendSimpleResponse(out, 404, "Not Found", "text/plain", "Content not found".getBytes(StandardCharsets.UTF_8));
+            return;
+        }
+
+        try (AssetFileDescriptor closeableAfd = afd; FileInputStream fis = closeableAfd.createInputStream()) {
+            long totalLen = closeableAfd.getLength();
+            if (totalLen <= 0) {
+                try {
+                    totalLen = fis.getChannel().size();
+                } catch (Exception ignored) {}
+            }
+
+            String rangeHeader = reqHeaders.get("range");
+            if (rangeHeader != null && totalLen > 0 && rangeHeader.toLowerCase(Locale.ROOT).startsWith("bytes=")) {
+                String spec = rangeHeader.substring(6).split(",")[0].trim();
+                String[] bounds = spec.split("-", -1);
+                long start = 0;
+                long end = totalLen - 1;
+                try {
+                    if (!bounds[0].isEmpty()) {
+                        start = Long.parseLong(bounds[0]);
+                    } else if (bounds.length > 1 && !bounds[1].isEmpty()) {
+                        long suffix = Long.parseLong(bounds[1]);
+                        start = Math.max(0, totalLen - suffix);
+                    }
+                    if (bounds.length > 1 && !bounds[1].isEmpty() && !bounds[0].isEmpty()) {
+                        end = Math.min(totalLen - 1, Long.parseLong(bounds[1]));
+                    }
+                } catch (NumberFormatException e) {
+                    start = 0;
+                    end = totalLen - 1;
+                }
+
+                if (start < 0 || start >= totalLen || end < start) {
+                    Map<String, String> extra = new HashMap<>();
+                    extra.put("Content-Range", "bytes */" + totalLen);
+                    writeHeaders(out, 416, "Range Not Satisfiable", "text/plain", 0, extra);
+                    out.flush();
+                    return;
+                }
+
+                long contentLen = (end - start) + 1;
+                Map<String, String> extra = new HashMap<>();
+                extra.put("Accept-Ranges", "bytes");
+                extra.put("Content-Range", "bytes " + start + "-" + end + "/" + totalLen);
+                writeHeaders(out, 206, "Partial Content", mimeType, contentLen, extra);
+
+                if (!headOnly) {
+                    long baseOffset = closeableAfd.getStartOffset();
+                    if (baseOffset > 0 || start > 0) {
+                        try {
+                            fis.getChannel().position((baseOffset > 0 ? baseOffset : 0) + start);
+                        } catch (Exception e) {
+                            skipFully(fis, start);
+                        }
+                    }
+                    copyBounded(fis, out, contentLen);
+                }
+                out.flush();
+                return;
+            }
+
+            Map<String, String> extra = new HashMap<>();
+            extra.put("Accept-Ranges", "bytes");
+            writeHeaders(out, 200, "OK", mimeType, totalLen > 0 ? totalLen : -1, extra);
+            if (!headOnly) {
+                long baseOffset = closeableAfd.getStartOffset();
+                if (baseOffset > 0) {
+                    try {
+                        fis.getChannel().position(baseOffset);
+                    } catch (Exception ignored) {}
+                }
+                copyBounded(fis, out, totalLen > 0 ? totalLen : Long.MAX_VALUE);
+            }
+            out.flush();
+        }
+    }
+
+    private void handleSafArt(OutputStream out, Map<String, String> params, boolean headOnly) throws IOException {
+        Uri contentUri = parseSafeContentUri(params.get("uri"));
+        if (contentUri == null) {
+            sendSimpleResponse(out, 400, "Bad Request", "text/plain", new byte[0]);
+            return;
+        }
+        byte[] artBytes = null;
+        MediaMetadataRetriever mmr = new MediaMetadataRetriever();
+        try {
+            mmr.setDataSource(appContext, contentUri);
+            byte[] embedded = mmr.getEmbeddedPicture();
+            if (embedded != null && embedded.length > 0) {
+                artBytes = embedded;
+            }
+        } catch (Exception ignored) {
+        } finally {
+            try {
+                mmr.release();
+            } catch (Exception ignored) {}
+        }
+
+        if (artBytes == null || artBytes.length == 0) {
+            sendSimpleResponse(out, 404, "Not Found", "text/plain", new byte[0]);
+            return;
+        }
+        String mime = "image/jpeg";
+        if (artBytes.length > 4 && (artBytes[0] & 0xFF) == 0x89 && artBytes[1] == 0x50) {
+            mime = "image/png";
+        } else if (
+            artBytes.length > 12 &&
+            artBytes[0] == 'R' && artBytes[1] == 'I' && artBytes[2] == 'F' && artBytes[3] == 'F' &&
+            artBytes[8] == 'W' && artBytes[9] == 'E' && artBytes[10] == 'B' && artBytes[11] == 'P'
+        ) {
+            mime = "image/webp";
+        }
+        Map<String, String> extra = new HashMap<>();
+        extra.put("Cache-Control", "public, max-age=86400");
+        writeHeaders(out, 200, "OK", mime, artBytes.length, extra);
+        if (!headOnly) {
+            out.write(artBytes);
+        }
+        out.flush();
+    }
+
+    private void handleSafLyrics(OutputStream out, Map<String, String> params, boolean headOnly) throws IOException {
+        Uri contentUri = parseSafeContentUri(params.get("uri"));
+        if (contentUri == null) {
+            sendSimpleResponse(out, 400, "Bad Request", "text/plain", new byte[0]);
+            return;
+        }
+        byte[] data = null;
+        try (InputStream is = appContext.getContentResolver().openInputStream(contentUri);
+             ByteArrayOutputStream baos = new ByteArrayOutputStream()) {
+            if (is != null) {
+                byte[] buf = new byte[8192];
+                int total = 0;
+                int r;
+                while ((r = is.read(buf)) != -1) {
+                    total += r;
+                    if (total > 512 * 1024) {
+                        data = null;
+                        break;
+                    }
+                    baos.write(buf, 0, r);
+                    data = baos.toByteArray();
+                }
+            }
+        } catch (Exception ignored) {}
+
+        if (data == null || data.length == 0) {
+            sendSimpleResponse(out, 404, "Not Found", "text/plain", new byte[0]);
+            return;
+        }
+        Map<String, String> extra = new HashMap<>();
+        extra.put("Cache-Control", "no-store");
+        writeHeaders(out, 200, "OK", "text/plain; charset=utf-8", data.length, extra);
+        if (!headOnly) {
+            out.write(data);
+        }
+        out.flush();
+    }
+
+    private void handleSafMeta(OutputStream out, Map<String, String> params, boolean headOnly) throws IOException {
+        Uri contentUri = parseSafeContentUri(params.get("uri"));
+        if (contentUri == null) {
+            sendSimpleResponse(out, 400, "Bad Request", "application/json", "{\"error\":\"Invalid uri\"}".getBytes(StandardCharsets.UTF_8));
+            return;
+        }
+        JSONObject json = new JSONObject();
+        MediaMetadataRetriever mmr = new MediaMetadataRetriever();
+        try {
+            mmr.setDataSource(appContext, contentUri);
+            putIfNotEmpty(json, "title", mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_TITLE));
+            putIfNotEmpty(json, "artist", mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ARTIST));
+            putIfNotEmpty(json, "album", mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ALBUM));
+            putIfNotEmpty(json, "albumArtist", mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ALBUMARTIST));
+            putIfNotEmpty(json, "genre", mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_GENRE));
+            putIfNotEmpty(json, "year", mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_YEAR));
+            putIfNotEmpty(json, "composer", mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_COMPOSER));
+            putIfNotEmpty(json, "trackNumber", mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_CD_TRACK_NUMBER));
+            putIfNotEmpty(json, "discNumber", mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DISC_NUMBER));
+            String durMs = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION);
+            if (durMs != null) {
+                try {
+                    long ms = Long.parseLong(durMs.trim());
+                    if (ms > 0) json.put("duration", Math.round(ms / 1000.0));
+                } catch (Exception ignored) {}
+            }
+            String bitrate = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_BITRATE);
+            if (bitrate != null) {
+                try {
+                    long bps = Long.parseLong(bitrate.trim());
+                    if (bps > 0) json.put("bitrate", Math.round(bps / 1000.0));
+                } catch (Exception ignored) {}
+            }
+        } catch (Exception ignored) {
+        } finally {
+            try {
+                mmr.release();
+            } catch (Exception ignored) {}
+        }
+        byte[] body = json.toString().getBytes(StandardCharsets.UTF_8);
+        Map<String, String> extra = new HashMap<>();
+        extra.put("Cache-Control", "private, max-age=300");
+        writeHeaders(out, 200, "OK", "application/json; charset=utf-8", body.length, extra);
+        if (!headOnly && body.length > 0) {
+            out.write(body);
+        }
+        out.flush();
     }
 
     private void handleRemoteProxy(

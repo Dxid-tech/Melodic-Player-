@@ -1,6 +1,7 @@
 package app.melodic.player;
 
 import android.Manifest;
+import android.app.Activity;
 import android.content.ActivityNotFoundException;
 import android.content.ClipData;
 import android.content.ClipboardManager;
@@ -16,12 +17,10 @@ import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.PowerManager;
+import android.provider.DocumentsContract;
 import android.provider.MediaStore;
 import android.provider.Settings;
-import java.net.URLEncoder;
-import java.nio.charset.StandardCharsets;
-import java.util.List;
-import java.util.UUID;
+import androidx.activity.result.ActivityResult;
 import androidx.core.content.ContextCompat;
 import com.getcapacitor.JSArray;
 import com.getcapacitor.JSObject;
@@ -29,10 +28,22 @@ import com.getcapacitor.PermissionState;
 import com.getcapacitor.Plugin;
 import com.getcapacitor.PluginCall;
 import com.getcapacitor.PluginMethod;
+import com.getcapacitor.annotation.ActivityCallback;
 import com.getcapacitor.annotation.CapacitorPlugin;
 import com.getcapacitor.annotation.Permission;
 import com.getcapacitor.annotation.PermissionCallback;
 import java.io.File;
+import java.net.URLEncoder;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import org.json.JSONObject;
@@ -1012,6 +1023,345 @@ public class MelodicAudioPlugin extends Plugin {
             getContext().startService(intent);
         } catch (Exception ignored) {}
         call.resolve();
+    }
+
+    @PluginMethod
+    public void pickExternalFolderTree(PluginCall call) {
+        try {
+            Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
+            intent.addFlags(
+                Intent.FLAG_GRANT_READ_URI_PERMISSION |
+                Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION |
+                Intent.FLAG_GRANT_PREFIX_URI_PERMISSION
+            );
+            startActivityForResult(call, intent, "handleExternalTreeResult");
+        } catch (ActivityNotFoundException e) {
+            JSObject ret = new JSObject();
+            ret.put("cancelled", true);
+            ret.put("error", "No external folder picker available on this device");
+            call.resolve(ret);
+        } catch (Exception e) {
+            JSObject ret = new JSObject();
+            ret.put("cancelled", true);
+            ret.put("error", e.getMessage() != null ? e.getMessage() : "Failed to open folder picker");
+            call.resolve(ret);
+        }
+    }
+
+    @ActivityCallback
+    private void handleExternalTreeResult(PluginCall call, ActivityResult result) {
+        if (call == null) return;
+        Intent data = result != null ? result.getData() : null;
+        if (result == null || result.getResultCode() != Activity.RESULT_OK || data == null || data.getData() == null) {
+            JSObject ret = new JSObject();
+            ret.put("cancelled", true);
+            call.resolve(ret);
+            return;
+        }
+        Uri treeUri = data.getData();
+        try {
+            int takeFlags = data.getFlags() & (Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
+            if ((takeFlags & Intent.FLAG_GRANT_READ_URI_PERMISSION) == 0) {
+                takeFlags = Intent.FLAG_GRANT_READ_URI_PERMISSION;
+            }
+            getContext().getContentResolver().takePersistableUriPermission(treeUri, Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        } catch (Exception ignored) {
+            // Some third-party DocumentsProviders grant temporary session read access only
+        }
+        scanSafTreeAsync(call, treeUri);
+    }
+
+    @PluginMethod
+    public void rescanExternalFolderTree(PluginCall call) {
+        String rawUri = safeStr(call.getString("treeUri", ""));
+        if (rawUri.isEmpty()) {
+            JSObject ret = new JSObject();
+            ret.put("cancelled", true);
+            ret.put("error", "Missing treeUri");
+            call.resolve(ret);
+            return;
+        }
+        Uri treeUri;
+        try {
+            treeUri = Uri.parse(rawUri);
+        } catch (Exception e) {
+            JSObject ret = new JSObject();
+            ret.put("cancelled", true);
+            ret.put("error", "Invalid treeUri");
+            call.resolve(ret);
+            return;
+        }
+        if (!"content".equalsIgnoreCase(treeUri.getScheme())) {
+            JSObject ret = new JSObject();
+            ret.put("cancelled", true);
+            ret.put("error", "Unsupported URI scheme");
+            call.resolve(ret);
+            return;
+        }
+        scanSafTreeAsync(call, treeUri);
+    }
+
+    private static class SafDirEntry {
+        final String docId;
+        final String relDir;
+        final String folderName;
+        SafDirEntry(String docId, String relDir, String folderName) {
+            this.docId = docId;
+            this.relDir = relDir;
+            this.folderName = folderName;
+        }
+    }
+
+    private void scanSafTreeAsync(PluginCall call, Uri treeUri) {
+        final String origin = ensureLoopbackOrigin();
+        ExecutorService exec = executor != null ? executor : Executors.newSingleThreadExecutor();
+        exec.execute(() -> {
+            JSArray tracks = new JSArray();
+            int folderCount = 0;
+            String rootDocId = "";
+            String treeName = "Carpeta externa";
+            try {
+                ContentResolver resolver = getContext().getContentResolver();
+                rootDocId = DocumentsContract.getTreeDocumentId(treeUri);
+                treeName = querySafDisplayName(resolver, DocumentsContract.buildDocumentUriUsingTree(treeUri, rootDocId), rootDocId);
+                if (treeName.isEmpty()) treeName = "Carpeta externa";
+
+                String[] proj = new String[] {
+                    DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                    DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                    DocumentsContract.Document.COLUMN_MIME_TYPE,
+                    DocumentsContract.Document.COLUMN_SIZE
+                };
+
+                ArrayDeque<SafDirEntry> queue = new ArrayDeque<>();
+                Set<String> visitedDirs = new HashSet<>();
+                queue.add(new SafDirEntry(rootDocId, treeName, treeName));
+                visitedDirs.add(rootDocId);
+
+                final int MAX_TRACKS = 15000;
+                final int MAX_DIRS = 5000;
+                int totalTracks = 0;
+
+                while (!queue.isEmpty() && totalTracks < MAX_TRACKS && visitedDirs.size() <= MAX_DIRS) {
+                    SafDirEntry curDir = queue.poll();
+                    if (curDir == null) break;
+                    folderCount++;
+
+                    Uri childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, curDir.docId);
+                    Map<String, String> imageByBase = new HashMap<>();
+                    String folderCommonCoverUri = "";
+                    Map<String, String[]> lyricsByBase = new HashMap<>(); // [uri, fileName, prioStr]
+
+                    List<String[]> rawAudio = new ArrayList<>(); // [docUri, fileName, mime, sizeStr]
+
+                    try (Cursor cursor = resolver.query(childrenUri, proj, null, null, null)) {
+                        if (cursor != null) {
+                            int idIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID);
+                            int nameIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME);
+                            int mimeIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE);
+                            int sizeIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_SIZE);
+
+                            while (cursor.moveToNext()) {
+                                String docId = idIdx >= 0 ? safeStr(cursor.getString(idIdx)) : "";
+                                if (docId.isEmpty()) continue;
+                                String name = nameIdx >= 0 ? safeStr(cursor.getString(nameIdx)) : "";
+                                if (name.isEmpty()) name = docId;
+                                String mime = mimeIdx >= 0 ? safeStr(cursor.getString(mimeIdx)) : "";
+                                long size = sizeIdx >= 0 ? cursor.getLong(sizeIdx) : 0L;
+
+                                if (DocumentsContract.Document.MIME_TYPE_DIR.equals(mime)) {
+                                    if (!visitedDirs.contains(docId)) {
+                                        visitedDirs.add(docId);
+                                        String nextRel = curDir.relDir + "/" + name;
+                                        queue.add(new SafDirEntry(docId, nextRel, name));
+                                    }
+                                    continue;
+                                }
+
+                                String lower = name.toLowerCase(Locale.ROOT);
+                                Uri docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId);
+                                String docUriStr = docUri.toString();
+
+                                if (isSafAudioFile(lower, mime)) {
+                                    rawAudio.add(new String[] { docUriStr, name, mime, String.valueOf(size) });
+                                } else if (isSafImageFile(lower, mime)) {
+                                    String base = stripExtension(lower);
+                                    imageByBase.put(base, docUriStr);
+                                    if (folderCommonCoverUri.isEmpty() && isCommonCoverName(base)) {
+                                        folderCommonCoverUri = docUriStr;
+                                    }
+                                } else if (isSafLyricsFile(lower)) {
+                                    String base = stripExtension(lower);
+                                    int prio = lower.endsWith(".lrc") ? 4 : lower.endsWith(".vtt") ? 3 : lower.endsWith(".srt") ? 2 : 1;
+                                    String[] prev = lyricsByBase.get(base);
+                                    int prevPrio = prev != null ? Integer.parseInt(prev[2]) : 0;
+                                    if (prev == null || prio > prevPrio) {
+                                        lyricsByBase.put(base, new String[] { docUriStr, name, String.valueOf(prio) });
+                                    }
+                                }
+                            }
+                        }
+                    } catch (Exception ignored) {
+                        // Continue scanning remaining sibling folders if one provider folder fails
+                    }
+
+                    if (folderCommonCoverUri.isEmpty() && imageByBase.size() == 1) {
+                        folderCommonCoverUri = imageByBase.values().iterator().next();
+                    }
+
+                    for (String[] a : rawAudio) {
+                        if (totalTracks >= MAX_TRACKS) break;
+                        String docUriStr = a[0];
+                        String fileName = a[1];
+                        String mime = a[2];
+                        long size = 0L;
+                        try { size = Long.parseLong(a[3]); } catch (Exception ignored) {}
+
+                        String rawBase = stripExtension(fileName);
+                        String baseLower = rawBase.toLowerCase(Locale.ROOT);
+
+                        String parsedArtist = "";
+                        String parsedTitle = rawBase;
+                        int dashIdx = rawBase.indexOf(" - ");
+                        if (dashIdx > 0 && dashIdx + 3 < rawBase.length()) {
+                            parsedArtist = rawBase.substring(0, dashIdx).trim();
+                            parsedTitle = rawBase.substring(dashIdx + 3).trim();
+                        }
+                        if (parsedTitle.isEmpty()) parsedTitle = rawBase;
+                        if (parsedArtist.isEmpty() && !curDir.folderName.equalsIgnoreCase(treeName)) {
+                            parsedArtist = curDir.folderName;
+                        }
+
+                        String matchedCoverUri = imageByBase.get(baseLower);
+                        if (matchedCoverUri == null || matchedCoverUri.isEmpty()) {
+                            matchedCoverUri = folderCommonCoverUri;
+                        }
+                        String[] matchedLyrics = lyricsByBase.get(baseLower);
+
+                        String encodedUri = urlEncodeUtf8(docUriStr);
+                        String streamUrl = !origin.isEmpty() ? (origin + "/saf-media?uri=" + encodedUri) : docUriStr;
+                        String artUrl = "";
+                        if (matchedCoverUri != null && !matchedCoverUri.isEmpty() && !origin.isEmpty()) {
+                            artUrl = origin + "/saf-media?uri=" + urlEncodeUtf8(matchedCoverUri);
+                        } else if (!origin.isEmpty()) {
+                            artUrl = origin + "/saf-art?uri=" + encodedUri;
+                        }
+
+                        JSObject item = new JSObject();
+                        item.put("id", "saf_" + stableHash36(docUriStr));
+                        item.put("title", parsedTitle.isEmpty() ? fileName : parsedTitle);
+                        item.put("artist", parsedArtist);
+                        item.put("album", curDir.folderName);
+                        item.put("duration", 0);
+                        item.put("mime", mime.isEmpty() ? "audio/*" : mime);
+                        item.put("fileSize", size);
+                        item.put("fileName", fileName);
+                        item.put("folder", curDir.folderName);
+                        item.put("relativePath", curDir.relDir + "/" + fileName);
+                        item.put("storageUri", docUriStr);
+                        item.put("src", streamUrl);
+                        if (!artUrl.isEmpty()) item.put("cover", artUrl);
+                        if (matchedCoverUri != null && !matchedCoverUri.isEmpty()) {
+                            item.put("hasSidecarCover", true);
+                        }
+                        if (matchedLyrics != null) {
+                            item.put("lyricsUri", matchedLyrics[0]);
+                            item.put("lyricsFileName", matchedLyrics[1]);
+                        }
+                        tracks.put(item);
+                        totalTracks++;
+                    }
+                }
+            } catch (Exception e) {
+                JSObject ret = new JSObject();
+                ret.put("cancelled", false);
+                ret.put("error", e.getMessage() != null ? e.getMessage() : "Error scanning external folder");
+                ret.put("treeUri", treeUri.toString());
+                ret.put("treeName", treeName);
+                ret.put("folderCount", folderCount);
+                ret.put("proxyOrigin", origin);
+                ret.put("tracks", tracks);
+                call.resolve(ret);
+                return;
+            }
+
+            JSObject ret = new JSObject();
+            ret.put("cancelled", false);
+            ret.put("treeUri", treeUri.toString());
+            ret.put("treeName", treeName);
+            ret.put("folderCount", folderCount);
+            ret.put("proxyOrigin", origin);
+            ret.put("tracks", tracks);
+            call.resolve(ret);
+        });
+    }
+
+    private static String querySafDisplayName(ContentResolver resolver, Uri docUri, String fallbackDocId) {
+        try (Cursor c = resolver.query(
+            docUri,
+            new String[] { DocumentsContract.Document.COLUMN_DISPLAY_NAME },
+            null,
+            null,
+            null
+        )) {
+            if (c != null && c.moveToFirst()) {
+                String name = safeStr(c.getString(0));
+                if (!name.isEmpty()) return name;
+            }
+        } catch (Exception ignored) {}
+        if (fallbackDocId != null && !fallbackDocId.isEmpty()) {
+            int colon = fallbackDocId.lastIndexOf(':');
+            String tail = colon >= 0 ? fallbackDocId.substring(colon + 1) : fallbackDocId;
+            int slash = tail.lastIndexOf('/');
+            String last = slash >= 0 ? tail.substring(slash + 1) : tail;
+            if (!last.isEmpty()) return last;
+        }
+        return "Carpeta externa";
+    }
+
+    private static boolean isSafAudioFile(String lowerName, String mime) {
+        if (mime != null) {
+            String lm = mime.toLowerCase(Locale.ROOT);
+            if (lm.startsWith("audio/") || "application/ogg".equals(lm)) return true;
+        }
+        return lowerName.matches(".*\\.(mp3|m4a|aac|flac|ogg|oga|opus|wav|weba|wma|alac|aiff|aif|dsf|dff|mka|mp2|m4b|mp4|3gp|amr|ape|wv)$");
+    }
+
+    private static boolean isSafImageFile(String lowerName, String mime) {
+        if (mime != null && mime.toLowerCase(Locale.ROOT).startsWith("image/")) return true;
+        return lowerName.matches(".*\\.(jpe?g|png|webp|gif|bmp)$");
+    }
+
+    private static boolean isSafLyricsFile(String lowerName) {
+        return lowerName.matches(".*\\.(lrc|vtt|srt|txt)$");
+    }
+
+    private static boolean isCommonCoverName(String baseLower) {
+        return baseLower.matches("^(cover|folder|front|album|albumart|albumartsmall|artwork|portada|caratula|thumb|disc)$");
+    }
+
+    private static String stripExtension(String name) {
+        if (name == null) return "";
+        int dot = name.lastIndexOf('.');
+        return dot > 0 ? name.substring(0, dot).trim() : name.trim();
+    }
+
+    private static String urlEncodeUtf8(String value) {
+        try {
+            return URLEncoder.encode(value, StandardCharsets.UTF_8.name());
+        } catch (Exception e) {
+            return value;
+        }
+    }
+
+    private static String stableHash36(String input) {
+        int h = 0x811c9dc5;
+        String s = input == null ? "" : input;
+        for (int i = 0; i < s.length(); i++) {
+            h ^= s.charAt(i);
+            h *= 0x01000193;
+        }
+        return Integer.toUnsignedString(h, 36);
     }
 
     private static String safeStr(String s) {

@@ -73,6 +73,8 @@ import {
   ensureLocalProxyOrigin,
   fetchAndroidLocalLyrics,
   fetchAndroidLocalMeta,
+  fetchAndroidSafLyrics,
+  fetchAndroidSafMeta,
   isAndroidApkRuntime,
   openYouTubeVideo,
   scanAndroidDeviceAudio,
@@ -177,6 +179,7 @@ import {
 } from './components/PlayerSliderStyleModal';
 import {
   ExternalFolderPickerModal,
+  type ExternalSafTrack,
   type StagedLocalFileEntry,
 } from './components/ExternalFolderPickerModal';
 import {
@@ -5546,21 +5549,27 @@ export default function App() {
   }, [syncAndroidDeviceAudio]);
 
   const importAndroidMediaStoreTracksInBackground = useCallback(
-    async (selectedTracks: Track[]) => {
+    async (
+      selectedTracks: ExternalSafTrack[],
+      safMeta?: { treeUri: string; treeName: string }
+    ) => {
       if (!selectedTracks.length) return;
       const es = resolveLanguage(lang) === 'es';
-      const selectedById = new Map(selectedTracks.map((t) => [t.id, t]));
+      const cleanedTracks: Track[] = selectedTracks.map(
+        ({ hasSidecarCover: _h, lyricsUri: _lu, lyricsFileName: _lf, ...rest }) => rest
+      );
+      const selectedById = new Map(cleanedTracks.map((t) => [t.id, t]));
 
-      // Add selected MediaStore tracks immediately so they appear right away
+      // Add selected tracks immediately so they appear right away
       setImportedTracks((prev) => {
         const prevById = new Map(prev.map((t) => [t.id, t]));
-        const mergedSelected = selectedTracks.map((tr) => {
+        const mergedSelected = cleanedTracks.map((tr) => {
           const old = prevById.get(tr.id);
           if (!old) return tr;
           const keepOldCover =
             old.cover &&
             !old.cover.startsWith('data:image/svg') &&
-            !/^http:\/\/127\.0\.0\.1:\d+\/local-art/.test(old.cover);
+            !/^http:\/\/127\.0\.0\.1:\d+\/(local-art|saf-art)/.test(old.cover);
           return { ...tr, cover: keepOldCover ? old.cover : tr.cover };
         });
         const rest = prev.filter((t) => !selectedById.has(t.id));
@@ -5569,8 +5578,30 @@ export default function App() {
         return next;
       });
 
-      const folderNames = new Set(selectedTracks.map((t) => t.folder || 'Music'));
+      const folderNames = new Set(cleanedTracks.map((t) => t.folder || 'Music'));
       setRegisteredFolders((prev) => {
+        if (safMeta?.treeUri) {
+          const folderId = `saf_${hashStableId(safMeta.treeUri)}`;
+          const entry: RegisteredFolder = {
+            id: folderId,
+            name: safMeta.treeName || (es ? 'Carpeta externa' : 'External folder'),
+            source: es
+              ? `${folderNames.size} subcarpetas externas`
+              : `${folderNames.size} external subfolders`,
+            addedAt: Date.now(),
+            lastScannedAt: Date.now(),
+            trackCount: cleanedTracks.length,
+            mode: 'handle',
+            needsPermission: false,
+          };
+          const next = [entry, ...prev.filter((f) => f.id !== folderId)];
+          try {
+            localStorage.setItem('melodic_registered_folders', JSON.stringify(next));
+          } catch {
+            // Ignore storage errors
+          }
+          return next;
+        }
         const nonMs = prev.filter((f) => !f.id.startsWith('msfld_'));
         const entry: RegisteredFolder = {
           id: 'msfld_all',
@@ -5588,7 +5619,7 @@ export default function App() {
               : `${folderNames.size} selected folders`,
           addedAt: Date.now(),
           lastScannedAt: Date.now(),
-          trackCount: selectedTracks.length,
+          trackCount: cleanedTracks.length,
           mode: 'handle',
           needsPermission: false,
         };
@@ -5620,14 +5651,26 @@ export default function App() {
           const slice = selectedTracks.slice(i, i + CHUNK);
           await Promise.allSettled(
             slice.map(async (tr) => {
-              const uriMatch = String(tr.storageUri || '').match(/^mediastore:\/\/(\d+)/);
-              const mediaStoreId = uriMatch ? Number(uriMatch[1]) : -1;
-              if (!Number.isFinite(mediaStoreId) || mediaStoreId < 0) return;
+              const rawStorage = String(tr.storageUri || '');
+              let meta = null;
+              let lyr = null;
 
-              const [meta, lyr] = await Promise.all([
-                fetchAndroidLocalMeta(mediaStoreId),
-                fetchAndroidLocalLyrics(mediaStoreId),
-              ]);
+              if (rawStorage.startsWith('content://')) {
+                [meta, lyr] = await Promise.all([
+                  fetchAndroidSafMeta(rawStorage),
+                  tr.lyricsUri
+                    ? fetchAndroidSafLyrics(tr.lyricsUri, tr.lyricsFileName || tr.fileName)
+                    : Promise.resolve(null),
+                ]);
+              } else {
+                const uriMatch = rawStorage.match(/^mediastore:\/\/(\d+)/);
+                const mediaStoreId = uriMatch ? Number(uriMatch[1]) : -1;
+                if (!Number.isFinite(mediaStoreId) || mediaStoreId < 0) return;
+                [meta, lyr] = await Promise.all([
+                  fetchAndroidLocalMeta(mediaStoreId),
+                  fetchAndroidLocalLyrics(mediaStoreId),
+                ]);
+              }
 
               if (meta) {
                 const patch: Partial<Track> = {};
@@ -8719,8 +8762,8 @@ export default function App() {
             void ingestLocalFileEntries(entries, { mode: 'import', autoPlay: false });
           }
         }}
-        onImportMediaStoreTracks={(tracks) => {
-          void importAndroidMediaStoreTracksInBackground(tracks);
+        onImportMediaStoreTracks={(tracks, safMeta) => {
+          void importAndroidMediaStoreTracksInBackground(tracks, safMeta);
         }}
         onClose={() => setFolderPickerOpen(false)}
       />

@@ -129,6 +129,36 @@ interface MelodicAudioNativePlugin {
     proxyOrigin?: string;
     tracks?: AndroidScannedTrack[];
   }>;
+  pickExternalFolderTree(): Promise<{
+    cancelled?: boolean;
+    error?: string;
+    treeUri?: string;
+    treeName?: string;
+    folderCount?: number;
+    proxyOrigin?: string;
+    tracks?: Array<
+      AndroidScannedTrack & {
+        hasSidecarCover?: boolean;
+        lyricsUri?: string;
+        lyricsFileName?: string;
+      }
+    >;
+  }>;
+  rescanExternalFolderTree(options: { treeUri: string }): Promise<{
+    cancelled?: boolean;
+    error?: string;
+    treeUri?: string;
+    treeName?: string;
+    folderCount?: number;
+    proxyOrigin?: string;
+    tracks?: Array<
+      AndroidScannedTrack & {
+        hasSidecarCover?: boolean;
+        lyricsUri?: string;
+        lyricsFileName?: string;
+      }
+    >;
+  }>;
   apiRequest(options: {
     path: string;
     method?: string;
@@ -463,6 +493,142 @@ export async function fetchAndroidLocalLyrics(
     const raw = (await res.text()).replace(/^\uFEFF/, '').trim();
     if (!raw) return null;
     const fileName = res.headers.get('X-Lyrics-File') || undefined;
+    return { raw, fileName };
+  } catch {
+    return null;
+  } finally {
+    window.clearTimeout(timer);
+  }
+}
+
+export interface AndroidSafTreeResult {
+  cancelled: boolean;
+  error?: string;
+  treeUri: string;
+  treeName: string;
+  folderCount: number;
+  proxyOrigin: string;
+  tracks: Array<Track & { hasSidecarCover?: boolean; lyricsUri?: string; lyricsFileName?: string }>;
+}
+
+function mapSafResult(
+  res: Awaited<ReturnType<MelodicAudioNativePlugin['pickExternalFolderTree']>>
+): AndroidSafTreeResult {
+  const proxyOrigin = String(res?.proxyOrigin || '').trim().replace(/\/+$/, '');
+  if (proxyOrigin) cachedLoopbackOrigin = proxyOrigin;
+  const rawTracks = Array.isArray(res?.tracks) ? res.tracks : [];
+  const tracks = rawTracks.map((item) => ({
+    id: item.id,
+    title: item.title || item.fileName || 'Audio',
+    artist: item.artist || 'Archivo externo',
+    album: item.album || item.folder || 'Music',
+    folder: item.folder || 'Music',
+    relativePath: item.relativePath || item.fileName || '',
+    fileName: item.fileName || '',
+    fileSize: item.fileSize || 0,
+    year: item.year,
+    platform: 'local' as const,
+    src: item.src || item.storageUri,
+    storageUri: item.storageUri,
+    mime: item.mime || 'audio/*',
+    cover: item.cover || undefined,
+    duration: Number(item.duration) || 0,
+    addedAt: Date.now(),
+    hasSidecarCover: Boolean(item.hasSidecarCover),
+    lyricsUri: item.lyricsUri || undefined,
+    lyricsFileName: item.lyricsFileName || undefined,
+  }));
+  return {
+    cancelled: Boolean(res?.cancelled),
+    error: res?.error,
+    treeUri: String(res?.treeUri || ''),
+    treeName: String(res?.treeName || 'Carpeta externa'),
+    folderCount: Number(res?.folderCount) || 0,
+    proxyOrigin,
+    tracks,
+  };
+}
+
+export async function pickAndroidExternalFolderTree(): Promise<AndroidSafTreeResult> {
+  if (!isAndroidApkRuntime()) {
+    return { cancelled: true, treeUri: '', treeName: '', folderCount: 0, proxyOrigin: '', tracks: [] };
+  }
+  try {
+    const res = await MelodicAudio.pickExternalFolderTree();
+    return mapSafResult(res);
+  } catch (err) {
+    return {
+      cancelled: true,
+      error: err instanceof Error ? err.message : 'Folder picker failed',
+      treeUri: '',
+      treeName: '',
+      folderCount: 0,
+      proxyOrigin: cachedLoopbackOrigin,
+      tracks: [],
+    };
+  }
+}
+
+export async function rescanAndroidExternalFolderTree(
+  treeUri: string
+): Promise<AndroidSafTreeResult> {
+  if (!isAndroidApkRuntime() || !treeUri) {
+    return { cancelled: true, treeUri: '', treeName: '', folderCount: 0, proxyOrigin: '', tracks: [] };
+  }
+  try {
+    const res = await MelodicAudio.rescanExternalFolderTree({ treeUri });
+    return mapSafResult(res);
+  } catch (err) {
+    return {
+      cancelled: true,
+      error: err instanceof Error ? err.message : 'Folder rescan failed',
+      treeUri,
+      treeName: '',
+      folderCount: 0,
+      proxyOrigin: cachedLoopbackOrigin,
+      tracks: [],
+    };
+  }
+}
+
+export async function fetchAndroidSafMeta(
+  contentUri: string
+): Promise<AndroidLocalMeta | null> {
+  if (!isAndroidApkRuntime() || !contentUri.startsWith('content://')) return null;
+  const origin = await ensureLocalProxyOrigin();
+  if (!origin) return null;
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), 3600);
+  try {
+    const res = await fetch(`${origin}/saf-meta?uri=${encodeURIComponent(contentUri)}`, {
+      signal: controller.signal,
+    });
+    if (!res.ok) return null;
+    const data = (await res.json()) as AndroidLocalMeta;
+    return data && typeof data === 'object' ? data : null;
+  } catch {
+    return null;
+  } finally {
+    window.clearTimeout(timer);
+  }
+}
+
+export async function fetchAndroidSafLyrics(
+  lyricsContentUri: string,
+  fileName?: string
+): Promise<AndroidLocalLyrics | null> {
+  if (!isAndroidApkRuntime() || !lyricsContentUri.startsWith('content://')) return null;
+  const origin = await ensureLocalProxyOrigin();
+  if (!origin) return null;
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), 3600);
+  try {
+    const res = await fetch(`${origin}/saf-lyrics?uri=${encodeURIComponent(lyricsContentUri)}`, {
+      signal: controller.signal,
+    });
+    if (!res.ok) return null;
+    const raw = (await res.text()).replace(/^\uFEFF/, '').trim();
+    if (!raw) return null;
     return { raw, fileName };
   } catch {
     return null;
