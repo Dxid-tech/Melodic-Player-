@@ -53,7 +53,9 @@ import {
 } from 'lucide-react';
 import { CoverArt } from './CoverArt';
 import { LikeStarsIcon } from './LikeStarsIcon';
+import { LyricoIcon } from './LyricoIcon';
 import { FolderTree } from './FolderTree';
+import { autoMatchBatchWithLyrico, autoMatchTrackWithLyrico } from '../lib/lyricoEngine';
 import type { DuplicateScanResult } from '../lib/dedupeTracks';
 import type { CollectionDetailTarget } from './CollectionDetailView';
 import { PlaylistSongAdderModal } from './PlaylistSongAdderModal';
@@ -270,6 +272,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
   } | null>(null);
   const [videosOnly, setVideosOnly] = useState(false);
   const [cardLabels, setCardLabels] = useState<Record<string, string>>(() => readLibraryLabels());
+  const [lyricoActiveId, setLyricoActiveId] = useState<string | null>(null);
   const [renameTarget, setRenameTarget] = useState<{
     key: string;
     originalLabel: string;
@@ -343,6 +346,54 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
         ? 'Nombre original restaurado'
         : 'Original name restored'
     );
+  };
+
+  const handleLyricoTrackSync = async (e: React.MouseEvent, track: Track) => {
+    e.stopPropagation();
+    if (lyricoActiveId) return;
+    setLyricoActiveId(track.id);
+    try {
+      const res = await autoMatchTrackWithLyrico(track, { forceCover: true, forceLyrics: true });
+      const parts = [];
+      if (res.coverUpdated) parts.push(es ? 'carátula HD' : 'HD cover');
+      if (res.lyricsUpdated) parts.push(es ? 'letra sincronizada' : 'synced lyrics');
+      onToast(
+        parts.length
+          ? es
+            ? `Lyrico: ${parts.join(' y ')} aplicadas a "${track.title}"`
+            : `Lyrico: ${parts.join(' and ')} applied to "${track.title}"`
+          : es
+          ? `Lyrico: "${track.title}" ya optimizada con carátula y letra`
+          : `Lyrico: "${track.title}" already optimized`
+      );
+    } catch {
+      onToast(es ? 'Lyrico: Error en la búsqueda de metadatos' : 'Lyrico: Metadata search error');
+    } finally {
+      setLyricoActiveId(null);
+    }
+  };
+
+  const handleLyricoCollectionSync = async (e: React.MouseEvent, title: string, tracks: Track[]) => {
+    e.stopPropagation();
+    if (!tracks.length || lyricoActiveId) return;
+    setLyricoActiveId(title);
+    onToast(
+      es
+        ? `Lyrico: Sincronizando ${tracks.length} canciones de "${title}"…`
+        : `Lyrico: Syncing ${tracks.length} tracks of "${title}"…`
+    );
+    try {
+      const res = await autoMatchBatchWithLyrico(tracks);
+      onToast(
+        es
+          ? `Lyrico: Sincronizadas ${res.total} canciones de "${title}" (${res.coversUpdated} carátulas, ${res.lyricsUpdated} letras)`
+          : `Lyrico: Synced ${res.total} tracks of "${title}" (${res.coversUpdated} covers, ${res.lyricsUpdated} lyrics)`
+      );
+    } catch {
+      onToast(es ? 'Lyrico: Error en la sincronización por lotes' : 'Lyrico: Batch sync error');
+    } finally {
+      setLyricoActiveId(null);
+    }
   };
 
   const handleCreatePlaylistFromTracks = (name: string, tracks: Track[]) => {
@@ -742,6 +793,18 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                 <span className="text-xs font-mono-tabular text-zinc-400 shrink-0">
                   {track.duration > 0 ? formatTime(track.duration) : 'LIVE'}
                 </span>
+
+                {!songSelectMode && (
+                  <button
+                    type="button"
+                    onClick={(e) => void handleLyricoTrackSync(e, track)}
+                    className="min-w-[34px] min-h-[34px] flex items-center justify-center rounded-full text-cyan-400 hover:text-cyan-300 hover:bg-cyan-500/15 transition-transform active:scale-90 shrink-0"
+                    title={es ? 'Lyrico · Sincronizar carátula y letra automática' : 'Lyrico · Auto sync cover & lyrics'}
+                    aria-label={es ? `Lyrico: sincronizar ${track.title}` : `Lyrico: sync ${track.title}`}
+                  >
+                    <LyricoIcon className="w-4 h-4" animating={lyricoActiveId === track.id} />
+                  </button>
+                )}
 
                 {!songSelectMode && (
                   <button
@@ -2415,26 +2478,38 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                         {selected && <Check className="w-3.5 h-3.5 text-black" strokeWidth={3} />}
                       </span>
                     ) : (
-                      <button
-                        type="button"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          const bestCoverTrack = pl.tracks.find((t) => t?.cover && !isGenericFallbackCover(t.cover)) || pl.tracks[0];
-                          setCollectionMenu({
-                            title: getCardLabel(`pl_${pl.id}`, pl.name),
-                            originalTitle: pl.name,
-                            cardKey: `pl_${pl.id}`,
-                            subtitle: `${pl.tracks.length} ${translate(lang, 'tracks')}`,
-                            tracks: pl.tracks,
-                            cover: bestCoverTrack?.cover,
-                            target: { kind: 'playlist', playlistId: pl.id },
-                          });
-                        }}
-                        className="absolute top-1.5 right-1.5 w-8 h-8 rounded-full bg-black/60 backdrop-blur-sm text-zinc-100 hover:text-white hover:bg-black/85 flex items-center justify-center opacity-95 sm:opacity-0 sm:group-hover:opacity-100 focus:opacity-100 transition-opacity z-10"
-                        aria-label={es ? `Opciones de ${pl.name}` : `Options for ${pl.name}`}
-                      >
-                        <MoreVertical className="w-4 h-4" />
-                      </button>
+                      <>
+                        <button
+                          type="button"
+                          onClick={(e) => void handleLyricoCollectionSync(e, pl.name, pl.tracks)}
+                          className="absolute top-1.5 left-1.5 w-7 h-7 rounded-full bg-black/60 backdrop-blur-sm text-cyan-400 hover:text-cyan-300 hover:bg-black/85 flex items-center justify-center opacity-95 sm:opacity-0 sm:group-hover:opacity-100 focus:opacity-100 transition-all active:scale-90 z-10"
+                          title={es ? `Lyrico · Sincronizar playlist ${pl.name}` : `Lyrico · Sync playlist ${pl.name}`}
+                          aria-label="Lyrico"
+                        >
+                          <LyricoIcon className="w-3.5 h-3.5" animating={lyricoActiveId === pl.name} />
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            const bestCoverTrack = pl.tracks.find((t) => t?.cover && !isGenericFallbackCover(t.cover)) || pl.tracks[0];
+                            setCollectionMenu({
+                              title: getCardLabel(`pl_${pl.id}`, pl.name),
+                              originalTitle: pl.name,
+                              cardKey: `pl_${pl.id}`,
+                              subtitle: `${pl.tracks.length} ${translate(lang, 'tracks')}`,
+                              tracks: pl.tracks,
+                              cover: bestCoverTrack?.cover,
+                              target: { kind: 'playlist', playlistId: pl.id },
+                            });
+                          }}
+                          className="absolute top-1.5 right-1.5 w-8 h-8 rounded-full bg-black/60 backdrop-blur-sm text-zinc-100 hover:text-white hover:bg-black/85 flex items-center justify-center opacity-95 sm:opacity-0 sm:group-hover:opacity-100 focus:opacity-100 transition-opacity z-10"
+                          aria-label={es ? `Opciones de ${pl.name}` : `Options for ${pl.name}`}
+                        >
+                          <MoreVertical className="w-4 h-4" />
+                        </button>
+                      </>
                     )}
                     <p className="text-[12px] sm:text-[13px] font-medium text-white truncate max-w-full mt-2 text-center leading-tight">
                       {getCardLabel(`pl_${pl.id}`, pl.name)}
@@ -2492,25 +2567,39 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                         </>
                       )}
                     </span>
-                    <button
-                      type="button"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        setCollectionMenu({
-                          title: displayName,
-                          originalTitle: name,
-                          cardKey: `fld_${name}`,
-                          subtitle: `${list.length} ${translate(lang, 'tracks')}`,
-                          tracks: list,
-                          cover: coverTrack?.cover,
-                          target: { kind: 'folder', title: displayName, tracks: list },
-                        });
-                      }}
-                      className="absolute top-1.5 right-1.5 w-8 h-8 rounded-full bg-black/65 backdrop-blur-sm border border-white/10 text-white hover:bg-black/90 flex items-center justify-center opacity-95 sm:opacity-0 sm:group-hover:opacity-100 focus:opacity-100 transition-opacity z-10"
-                      aria-label={es ? `Opciones de ${displayName}` : `Options for ${displayName}`}
-                    >
-                      <MoreVertical className="w-3.5 h-3.5" />
-                    </button>
+                    {collectionSelectMode ? null : (
+                      <>
+                        <button
+                          type="button"
+                          onClick={(e) => void handleLyricoCollectionSync(e, displayName, list)}
+                          className="absolute top-1.5 left-1.5 w-7 h-7 rounded-full bg-black/65 backdrop-blur-sm text-cyan-400 hover:text-cyan-300 hover:bg-black/90 flex items-center justify-center opacity-95 sm:opacity-0 sm:group-hover:opacity-100 focus:opacity-100 transition-all active:scale-90 z-10"
+                          title={es ? `Lyrico · Sincronizar carpeta ${displayName}` : `Lyrico · Sync folder ${displayName}`}
+                          aria-label="Lyrico"
+                        >
+                          <LyricoIcon className="w-3.5 h-3.5" animating={lyricoActiveId === displayName} />
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setCollectionMenu({
+                              title: displayName,
+                              originalTitle: name,
+                              cardKey: `fld_${name}`,
+                              subtitle: `${list.length} ${translate(lang, 'tracks')}`,
+                              tracks: list,
+                              cover: coverTrack?.cover,
+                              target: { kind: 'folder', title: displayName, tracks: list },
+                            });
+                          }}
+                          className="absolute top-1.5 right-1.5 w-8 h-8 rounded-full bg-black/65 backdrop-blur-sm border border-white/10 text-white hover:bg-black/90 flex items-center justify-center opacity-95 sm:opacity-0 sm:group-hover:opacity-100 focus:opacity-100 transition-opacity z-10"
+                          aria-label={es ? `Opciones de ${displayName}` : `Options for ${displayName}`}
+                        >
+                          <MoreVertical className="w-3.5 h-3.5" />
+                        </button>
+                      </>
+                    )}
                     <div className="absolute inset-x-0 bottom-0 p-2 sm:p-2.5 pointer-events-none">
                       <p className="text-xs sm:text-[13px] font-bold text-white truncate leading-tight">
                         {displayName}
@@ -2661,25 +2750,37 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                         )}
                       </span>
                     ) : (
-                      <button
-                        type="button"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          setCollectionMenu({
-                            title: displayName,
-                            originalTitle: name,
-                            cardKey: `alb_${name}`,
-                            subtitle: `${list[0]?.artist || ''} · ${list.length} ${translate(lang, 'tracks')}`,
-                            tracks: list,
-                            cover: coverTrack?.cover,
-                            target,
-                          });
-                        }}
-                        className="absolute top-1.5 right-1.5 w-7 h-7 rounded-full bg-black/55 backdrop-blur-sm text-zinc-200 hover:text-white hover:bg-black/85 flex items-center justify-center opacity-80 sm:opacity-0 sm:group-hover:opacity-100 focus:opacity-100 transition-opacity z-10"
-                        aria-label={es ? `Opciones de ${displayName}` : `Options for ${displayName}`}
-                      >
-                        <MoreVertical className="w-3.5 h-3.5" />
-                      </button>
+                      <>
+                        <button
+                          type="button"
+                          onClick={(e) => void handleLyricoCollectionSync(e, name, list)}
+                          className="absolute top-1.5 left-1.5 w-7 h-7 rounded-full bg-black/55 backdrop-blur-sm text-cyan-400 hover:text-cyan-300 hover:bg-black/85 flex items-center justify-center opacity-95 sm:opacity-0 sm:group-hover:opacity-100 focus:opacity-100 transition-all active:scale-90 z-10"
+                          title={es ? `Lyrico · Sincronizar álbum ${displayName}` : `Lyrico · Sync album ${displayName}`}
+                          aria-label="Lyrico"
+                        >
+                          <LyricoIcon className="w-3.5 h-3.5" animating={lyricoActiveId === name} />
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setCollectionMenu({
+                              title: displayName,
+                              originalTitle: name,
+                              cardKey: `alb_${name}`,
+                              subtitle: `${list[0]?.artist || ''} · ${list.length} ${translate(lang, 'tracks')}`,
+                              tracks: list,
+                              cover: coverTrack?.cover,
+                              target,
+                            });
+                          }}
+                          className="absolute top-1.5 right-1.5 w-7 h-7 rounded-full bg-black/55 backdrop-blur-sm text-zinc-200 hover:text-white hover:bg-black/85 flex items-center justify-center opacity-80 sm:opacity-0 sm:group-hover:opacity-100 focus:opacity-100 transition-opacity z-10"
+                          aria-label={es ? `Opciones de ${displayName}` : `Options for ${displayName}`}
+                        >
+                          <MoreVertical className="w-3.5 h-3.5" />
+                        </button>
+                      </>
                     )}
                     <p className="text-[12px] sm:text-[13px] font-medium text-white truncate max-w-full mt-2 text-center leading-tight">
                       {displayName}

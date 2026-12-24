@@ -442,6 +442,29 @@ class MelodicAudioEngine {
   public onYtModeChange?: (active: boolean, videoId: string | null) => void;
   public onEqStatusChange?: (status: EqualizerEngineStatus) => void;
 
+  private wakeLockSentinel: any = null;
+
+  private async updateWakeLock() {
+    try {
+      if (typeof navigator === 'undefined' || !('wakeLock' in navigator)) return;
+      if (this.isPlaying) {
+        if (!this.wakeLockSentinel) {
+          this.wakeLockSentinel = await (navigator as any).wakeLock.request('screen');
+          this.wakeLockSentinel?.addEventListener?.('release', () => {
+            this.wakeLockSentinel = null;
+          });
+        }
+      } else {
+        if (this.wakeLockSentinel) {
+          await this.wakeLockSentinel.release();
+          this.wakeLockSentinel = null;
+        }
+      }
+    } catch {
+      // Ignore wake lock refusal or release errors
+    }
+  }
+
   constructor() {
     this.audio = new Audio();
     this.audio.preload = 'auto';
@@ -930,7 +953,7 @@ class MelodicAudioEngine {
 
   private startBackgroundKeepAlive() {
     if (typeof window === 'undefined' || typeof document === 'undefined') return;
-    if (!document.hidden || !this.isPlaying || this.userInitiatedPause) return;
+    if (!this.isPlaying || this.userInitiatedPause) return;
     this.stopBackgroundKeepAlive();
 
     // Unthrottled Blob Web Worker keeps Windows (Chrome/Edge) & Android background checks alive reliably

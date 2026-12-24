@@ -31,6 +31,8 @@ import {
 import { CoverArt } from './CoverArt';
 import { LikeStarsIcon } from './LikeStarsIcon';
 import { StationStarsIcon } from './StationStarsIcon';
+import { LyricoIcon } from './LyricoIcon';
+import { autoMatchTrackWithLyrico, autoMatchBatchWithLyrico } from '../lib/lyricoEngine';
 import { formatTime, upgradeCoverUrl } from '../lib/importers';
 import { safeApiFetchJson, searchMusicDirectClient } from '../lib/directResolver';
 import { isUnavailableTrack } from '../lib/unavailableTracks';
@@ -418,6 +420,58 @@ export const CollectionDetailView: React.FC<CollectionDetailViewProps> = ({
     }
   };
 
+  const [activeLyricoTrackId, setActiveLyricoTrackId] = useState<string | null>(null);
+  const [isLyricoCollectionSyncing, setIsLyricoCollectionSyncing] = useState(false);
+  const [lyricoProgress, setLyricoProgress] = useState<{ done: number; total: number } | null>(null);
+
+  const handleLyricoTrackSync = async (e: React.MouseEvent, track: Track) => {
+    e.stopPropagation();
+    if (activeLyricoTrackId === track.id) return;
+    setActiveLyricoTrackId(track.id);
+    try {
+      const res = await autoMatchTrackWithLyrico(track, { forceCover: true, forceLyrics: true });
+      if (res.coverUpdated || res.lyricsUpdated) {
+        onToast?.(
+          es
+            ? `Lyrico: Actualizado «${track.title}» (${res.coverUpdated ? 'Carátula' : ''}${res.coverUpdated && res.lyricsUpdated ? ' + ' : ''}${res.lyricsUpdated ? (res.hasSyncedLyrics ? 'Letra sincronizada' : 'Letra') : ''})`
+            : `Lyrico: Updated "${track.title}"`
+        );
+      } else {
+        onToast?.(es ? `Lyrico: Sin cambios para «${track.title}»` : `Lyrico: No updates found for "${track.title}"`);
+      }
+    } catch {
+      onToast?.(es ? 'Lyrico: Error al buscar carátula/letra' : 'Lyrico: Search error');
+    } finally {
+      setActiveLyricoTrackId(null);
+    }
+  };
+
+  const handleLyricoCollectionSync = async () => {
+    if (isLyricoCollectionSyncing || !resolved.tracks.length) return;
+    setIsLyricoCollectionSyncing(true);
+    setLyricoProgress({ done: 0, total: resolved.tracks.length });
+    onToast?.(
+      es
+        ? `Lyrico: Sincronizando ${resolved.tracks.length} canciones...`
+        : `Lyrico: Syncing ${resolved.tracks.length} tracks...`
+    );
+    try {
+      const res = await autoMatchBatchWithLyrico(resolved.tracks, (done, total) => {
+        setLyricoProgress({ done, total });
+      });
+      onToast?.(
+        es
+          ? `Lyrico completado: ${res.coversUpdated} carátulas y ${res.lyricsUpdated} letras actualizadas.`
+          : `Lyrico finished: ${res.coversUpdated} covers and ${res.lyricsUpdated} lyrics updated.`
+      );
+    } catch {
+      onToast?.(es ? 'Lyrico: Error durante la sincronización' : 'Lyrico: Sync error');
+    } finally {
+      setIsLyricoCollectionSyncing(false);
+      setLyricoProgress(null);
+    }
+  };
+
   // Automatically load catalog when opening an artist with 0 cached songs
   useEffect(() => {
     if (target.kind === 'artist' && resolved.tracks.length === 0 && !fetchingArtist && fetchedArtistTracks.length === 0) {
@@ -801,6 +855,20 @@ export const CollectionDetailView: React.FC<CollectionDetailViewProps> = ({
                     <span className="truncate">{translate(lang, 'startRadio')}</span>
                   </button>
 
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMenuOpen(false);
+                      void handleLyricoCollectionSync();
+                    }}
+                    className="w-full px-3 py-2.5 rounded-xl hover:bg-emerald-500/10 text-xs font-medium text-emerald-300 flex items-center gap-2.5 text-left transition-colors"
+                  >
+                    <LyricoIcon className="w-4 h-4 shrink-0 text-emerald-300" />
+                    <span className="truncate">
+                      {es ? 'Lyrico · Sincronizar carátulas y letras' : 'Lyrico · Sync covers & lyrics'}
+                    </span>
+                  </button>
+
                   <div className="my-1 border-t border-white/10" />
                 </>
               )}
@@ -1123,6 +1191,26 @@ export const CollectionDetailView: React.FC<CollectionDetailViewProps> = ({
                           : undefined
                       }
                     />
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={handleLyricoCollectionSync}
+                    disabled={isLyricoCollectionSyncing}
+                    className="min-w-[44px] min-h-[44px] px-3.5 rounded-full bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/30 text-emerald-300 inline-flex items-center justify-center gap-1.5 transition-transform active:scale-95 text-xs font-semibold"
+                    aria-label="Lyrico · Sincronizar carátulas y letras"
+                    title={
+                      lyricoProgress
+                        ? `Lyrico: ${lyricoProgress.done}/${lyricoProgress.total}`
+                        : 'Lyrico · Sincronizar carátulas y letras en lote'
+                    }
+                  >
+                    <LyricoIcon className={`w-4.5 h-4.5 ${isLyricoCollectionSyncing ? 'animate-spin' : ''}`} />
+                    <span className="hidden sm:inline">
+                      {isLyricoCollectionSyncing && lyricoProgress
+                        ? `${lyricoProgress.done}/${lyricoProgress.total}`
+                        : 'Lyrico'}
+                    </span>
                   </button>
                 </>
               )}
@@ -1465,6 +1553,18 @@ export const CollectionDetailView: React.FC<CollectionDetailViewProps> = ({
                     <span className="text-xs font-mono-tabular text-zinc-400 hidden sm:inline shrink-0">
                       {track.duration > 0 ? formatTime(track.duration) : 'LIVE'}
                     </span>
+
+                    <button
+                      type="button"
+                      onClick={(e) => handleLyricoTrackSync(e, track)}
+                      className={`min-w-[36px] min-h-[36px] rounded-full flex items-center justify-center transition-colors shrink-0 ${
+                        activeLyricoTrackId === track.id ? 'text-emerald-300 animate-pulse' : 'text-zinc-500 hover:text-emerald-300 hover:bg-emerald-500/10'
+                      }`}
+                      aria-label="Lyrico · Sincronizar carátula y letra"
+                      title="Lyrico · Sincronizar carátula y letra"
+                    >
+                      <LyricoIcon className="w-3.5 h-3.5" />
+                    </button>
 
                     <button
                       type="button"

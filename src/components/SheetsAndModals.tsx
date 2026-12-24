@@ -62,6 +62,8 @@ import {
 import { CoverArt } from './CoverArt';
 import { LikeStarsIcon } from './LikeStarsIcon';
 import { StationStarsIcon } from './StationStarsIcon';
+import { LyricoIcon } from './LyricoIcon';
+import { autoMatchTrackWithLyrico } from '../lib/lyricoEngine';
 import { SmartMixModal } from './SmartMixModal';
 import { TrackStoreLinks } from '../lib/storeLinks';
 import { getPlayerSliderStyleLabel } from './PlayerSliderStyleModal';
@@ -1865,6 +1867,33 @@ export const SheetsAndModals: React.FC<SheetsAndModalsProps> = ({
                 onClick={() => {
                   onContextDownload(menuTrack);
                   closeTrackMenu();
+                }}
+              />
+            </div>
+
+            {/* Lyrico: Auto-sync Cover & Lyrics */}
+            <div className="space-y-[2px]">
+              <SegRow
+                icon={LyricoIcon}
+                label={es ? 'Lyrico · Sincronizar carátula y letra' : 'Lyrico · Sync cover & lyrics'}
+                activeTint="#34d399"
+                pos="single"
+                onClick={async () => {
+                  closeTrackMenu();
+                  try {
+                    const res = await autoMatchTrackWithLyrico(menuTrack, { forceCover: true, forceLyrics: true });
+                    if (res.coverUpdated || res.lyricsUpdated) {
+                      notify(
+                        es
+                          ? `Lyrico: Actualizado «${menuTrack.title}» (${res.coverUpdated ? 'Carátula' : ''}${res.coverUpdated && res.lyricsUpdated ? ' + ' : ''}${res.lyricsUpdated ? (res.hasSyncedLyrics ? 'Letra sincronizada' : 'Letra') : ''})`
+                          : `Lyrico: Updated "${menuTrack.title}"`
+                      );
+                    } else {
+                      notify(es ? `Lyrico: Sin cambios para «${menuTrack.title}»` : `Lyrico: No changes found`);
+                    }
+                  } catch {
+                    notify(es ? 'Lyrico: Error de sincronización' : 'Lyrico: Sync error');
+                  }
                 }}
               />
             </div>
@@ -4159,6 +4188,27 @@ export const SheetsAndModals: React.FC<SheetsAndModalsProps> = ({
               closeTrackMenu();
             }}
           />
+          <ActionButton
+            icon={LyricoIcon}
+            label={es ? 'Lyrico · Sincronizar carátula y letra' : 'Lyrico · Sync cover & lyrics'}
+            onClick={async () => {
+              closeTrackMenu();
+              try {
+                const res = await autoMatchTrackWithLyrico(menuTrack, { forceCover: true, forceLyrics: true });
+                if (res.coverUpdated || res.lyricsUpdated) {
+                  notify(
+                    es
+                      ? `Lyrico: Actualizado «${menuTrack.title}» (${res.coverUpdated ? 'Carátula' : ''}${res.coverUpdated && res.lyricsUpdated ? ' + ' : ''}${res.lyricsUpdated ? (res.hasSyncedLyrics ? 'Letra sincronizada' : 'Letra') : ''})`
+                      : `Lyrico: Updated "${menuTrack.title}"`
+                  );
+                } else {
+                  notify(es ? `Lyrico: Sin cambios para «${menuTrack.title}»` : `Lyrico: No changes found`);
+                }
+              } catch {
+                notify(es ? 'Lyrico: Error de sincronización' : 'Lyrico: Sync error');
+              }
+            }}
+          />
           <TrackStoreLinks
             track={menuTrack}
             es={es}
@@ -4198,6 +4248,27 @@ export const SheetsAndModals: React.FC<SheetsAndModalsProps> = ({
             icon={Pencil}
             label={translate(lang, 'editTrack')}
             onClick={() => onOpenSheet('editTrack')}
+          />
+          <ActionButton
+            icon={LyricoIcon}
+            label={es ? 'Lyrico · Sincronizar carátula y letra' : 'Lyrico · Sync cover & lyrics'}
+            onClick={async () => {
+              onClose();
+              try {
+                const res = await autoMatchTrackWithLyrico(currentTrack, { forceCover: true, forceLyrics: true });
+                if (res.coverUpdated || res.lyricsUpdated) {
+                  notify(
+                    es
+                      ? `Lyrico: Actualizado «${currentTrack.title}» (${res.coverUpdated ? 'Carátula' : ''}${res.coverUpdated && res.lyricsUpdated ? ' + ' : ''}${res.lyricsUpdated ? (res.hasSyncedLyrics ? 'Letra sincronizada' : 'Letra') : ''})`
+                      : `Lyrico: Updated "${currentTrack.title}"`
+                  );
+                } else {
+                  notify(es ? `Lyrico: Sin cambios para «${currentTrack.title}»` : `Lyrico: No changes found`);
+                }
+              } catch {
+                notify(es ? 'Lyrico: Error de sincronización' : 'Lyrico: Sync error');
+              }
+            }}
           />
           <ActionButton
             icon={Plus}

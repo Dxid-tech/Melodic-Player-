@@ -18,6 +18,8 @@ import {
 } from 'lucide-react';
 import type { CollectionDetailTarget } from './CollectionDetailView';
 import { RenameItemModal } from './RenameItemModal';
+import { LyricoIcon } from './LyricoIcon';
+import { autoMatchBatchWithLyrico } from '../lib/lyricoEngine';
 import {
   LIBRARY_LABELS_EVENT,
   readLibraryLabels,
@@ -178,6 +180,21 @@ export const FolderTree: React.FC<FolderTreeProps> = ({
     setSelectMode(false);
     setSelectedKeys(new Set());
     setConfirmBulk(false);
+  };
+
+  const [syncingFolderKey, setSyncingFolderKey] = useState<string | null>(null);
+
+  const handleLyricoSync = async (node: Node) => {
+    const key = node.path.join('/');
+    if (syncingFolderKey === key || !node.total.length) return;
+    setSyncingFolderKey(key);
+    try {
+      await autoMatchBatchWithLyrico(node.total);
+    } catch {
+      // Ignore
+    } finally {
+      setSyncingFolderKey(null);
+    }
   };
 
   const menuChars = menuNode ? summarizeCollectionCharacteristics(menuNode.total, es) : null;
@@ -408,18 +425,36 @@ export const FolderTree: React.FC<FolderTreeProps> = ({
                   </p>
                 </div>
                 {!selectMode && (
-                  <button
-                    type="button"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      setConfirmKey(null);
-                      setMenuNode(child);
-                    }}
-                    className="w-7 h-7 rounded-full hover:bg-white/10 text-zinc-400 hover:text-white flex items-center justify-center shrink-0"
-                    aria-label={es ? `Opciones de ${displayName}` : `Options for ${displayName}`}
-                  >
-                    <MoreVertical className="w-3.5 h-3.5" />
-                  </button>
+                  <div className="flex items-center gap-1 shrink-0">
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        void handleLyricoSync(child);
+                      }}
+                      className={`w-7 h-7 rounded-full hover:bg-emerald-500/15 flex items-center justify-center shrink-0 transition-colors ${
+                        syncingFolderKey === child.path.join('/')
+                          ? 'text-emerald-300 animate-spin'
+                          : 'text-zinc-500 hover:text-emerald-300'
+                      }`}
+                      aria-label="Lyrico · Sincronizar carátulas y letras"
+                      title="Lyrico · Sincronizar carátulas y letras"
+                    >
+                      <LyricoIcon className="w-3.5 h-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setConfirmKey(null);
+                        setMenuNode(child);
+                      }}
+                      className="w-7 h-7 rounded-full hover:bg-white/10 text-zinc-400 hover:text-white flex items-center justify-center shrink-0"
+                      aria-label={es ? `Opciones de ${displayName}` : `Options for ${displayName}`}
+                    >
+                      <MoreVertical className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
                 )}
               </div>
             );
@@ -462,18 +497,36 @@ export const FolderTree: React.FC<FolderTreeProps> = ({
               </div>
 
               {!selectMode && (
-                <button
-                  type="button"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    setConfirmKey(null);
-                    setMenuNode(child);
-                  }}
-                  className="w-9 h-9 rounded-full hover:bg-white/10 text-zinc-300 hover:text-white flex items-center justify-center shrink-0"
-                  aria-label={es ? `Opciones de ${displayName}` : `Options for ${displayName}`}
-                >
-                  <MoreVertical className="w-4 h-4" />
-                </button>
+                <div className="flex items-center gap-1 shrink-0">
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      void handleLyricoSync(child);
+                    }}
+                    className={`w-9 h-9 rounded-full hover:bg-emerald-500/15 flex items-center justify-center shrink-0 transition-colors ${
+                      syncingFolderKey === child.path.join('/')
+                        ? 'text-emerald-300 animate-spin'
+                        : 'text-zinc-400 hover:text-emerald-300'
+                    }`}
+                    aria-label="Lyrico · Sincronizar carátulas y letras"
+                    title="Lyrico · Sincronizar carátulas y letras"
+                  >
+                    <LyricoIcon className="w-4 h-4" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setConfirmKey(null);
+                      setMenuNode(child);
+                    }}
+                    className="w-9 h-9 rounded-full hover:bg-white/10 text-zinc-300 hover:text-white flex items-center justify-center shrink-0"
+                    aria-label={es ? `Opciones de ${displayName}` : `Options for ${displayName}`}
+                  >
+                    <MoreVertical className="w-4 h-4" />
+                  </button>
+                </div>
               )}
             </div>
           );
@@ -600,6 +653,19 @@ export const FolderTree: React.FC<FolderTreeProps> = ({
             >
               <ExternalLink className="w-4 h-4 shrink-0 text-zinc-300" />
               <span>{es ? 'Ver canciones y carátulas' : 'View songs & covers'}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                const target = menuNode;
+                setMenuNode(null);
+                void handleLyricoSync(target);
+              }}
+              className="w-full px-3.5 py-3 rounded-2xl hover:bg-emerald-500/10 text-sm font-medium text-emerald-300 flex items-center gap-3 text-left transition-colors"
+            >
+              <LyricoIcon className="w-4 h-4 shrink-0 text-emerald-300" />
+              <span>{es ? 'Lyrico · Sincronizar carátulas y letras' : 'Lyrico · Sync covers & lyrics'}</span>
             </button>
 
             <button

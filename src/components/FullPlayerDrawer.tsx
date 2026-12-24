@@ -38,6 +38,8 @@ import {
 } from 'lucide-react';
 import { CoverArt } from './CoverArt';
 import { LikeStarsIcon } from './LikeStarsIcon';
+import { LyricoIcon } from './LyricoIcon';
+import { autoMatchTrackWithLyrico } from '../lib/lyricoEngine';
 import { getPlayerSliderStyleLabel } from './PlayerSliderStyleModal';
 import { SlidingArtistText } from './SlidingArtistText';
 import { StationStarsIcon } from './StationStarsIcon';
@@ -157,6 +159,7 @@ interface FullPlayerDrawerProps {
   onShare: () => void;
   onOpenMenu?: () => void;
   onOpenSliderStyle?: () => void;
+  onToast?: (msg: string) => void;
 }
 
 interface CanvasParticle {
@@ -959,6 +962,7 @@ export const FullPlayerDrawer: React.FC<FullPlayerDrawerProps> = ({
   onShare,
   onOpenMenu,
   onOpenSliderStyle,
+  onToast,
 }) => {
   const [showLyrics, setShowLyrics] = useState(false);
   const [videoLyricsOpen, setVideoLyricsOpen] = useState(false);
@@ -972,8 +976,39 @@ export const FullPlayerDrawer: React.FC<FullPlayerDrawerProps> = ({
   const [lyricNotice, setLyricNotice] = useState<string | null>(null);
   const [lyricLangPref, setLyricLangPref] = useState<LyricLanguageCode>(() => getLyricsLangPref());
   const [lyricFontPx, setLyricFontPx] = useState<number>(() => getLyricsFontPx());
+  const [lyricoLoading, setLyricoLoading] = useState(false);
   const lyricFileInputRef = useRef<HTMLInputElement | null>(null);
   const activeLyricRef = useRef<HTMLParagraphElement | null>(null);
+
+  const handleLyricoMatch = async () => {
+    if (lyricoLoading || !track) return;
+    setLyricoLoading(true);
+    try {
+      const res = await autoMatchTrackWithLyrico(track, { forceCover: true, forceLyrics: true });
+      const msg = res.coverUpdated || res.lyricsUpdated
+        ? (es
+            ? `Lyrico: Sincronizado «${track.title}» (${res.coverUpdated ? 'Carátula' : ''}${res.coverUpdated && res.lyricsUpdated ? ' + ' : ''}${res.lyricsUpdated ? (res.hasSyncedLyrics ? 'Letra sincronizada' : 'Letra') : ''})`
+            : `Lyrico: Synced "${track.title}"`)
+        : (es ? `Lyrico: Sin cambios para «${track.title}»` : `Lyrico: No changes found for "${track.title}"`);
+      if (onToast) {
+        onToast(msg);
+      } else {
+        setLyricNotice(msg);
+      }
+      if (res.coverUpdated || res.lyricsUpdated) {
+        const custom = await loadCustomTrackLyrics(track.id);
+        if (custom) {
+          setLyrics(parseAnyLyrics(custom.raw, { source: (custom as any).source || 'Lyrico' }));
+        }
+      }
+    } catch {
+      const errMsg = es ? 'Lyrico: Error de sincronización' : 'Lyrico: Sync error';
+      if (onToast) onToast(errMsg);
+      else setLyricNotice(errMsg);
+    } finally {
+      setLyricoLoading(false);
+    }
+  };
 
   useEffect(() => {
     setLyricOffset(getTrackLyricOffset(track?.id));
@@ -1884,6 +1919,20 @@ export const FullPlayerDrawer: React.FC<FullPlayerDrawerProps> = ({
           {/* Compact Lyrics Toolbar */}
           <div className="px-3 py-2 border-b border-white/10 flex flex-wrap items-center justify-between gap-1.5 shrink-0">
             <div className="flex items-center gap-1 flex-wrap">
+              <button
+                type="button"
+                onClick={handleLyricoMatch}
+                disabled={lyricoLoading}
+                className="h-7 px-2.5 rounded-full bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-500/40 text-[10px] font-semibold text-emerald-300 inline-flex items-center gap-1 active:scale-95 transition-transform"
+                title={
+                  es
+                    ? 'Lyrico: Buscar letra y carátula HD en automático'
+                    : 'Lyrico: Auto-match lyrics & HD cover'
+                }
+              >
+                <LyricoIcon className={`w-3 h-3 ${lyricoLoading ? 'animate-spin' : ''}`} />
+                <span>Lyrico</span>
+              </button>
               <button
                 type="button"
                 onClick={() => lyricFileInputRef.current?.click()}
@@ -2826,6 +2875,21 @@ export const FullPlayerDrawer: React.FC<FullPlayerDrawerProps> = ({
                 <Mic2 className={`w-5 h-5 ${showLyrics ? '' : 'text-white'}`} />
                 <span className="text-[11px] font-medium text-zinc-200 truncate w-full">
                   {es ? 'Letras' : 'Lyrics'}
+                </span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setDetailsOpen(false);
+                  void handleLyricoMatch();
+                }}
+                className="min-h-[56px] p-2.5 rounded-2xl bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/30 flex flex-col items-center justify-center gap-1.5 text-center transition-colors"
+                title={es ? 'Lyrico · Sincronizar carátula y letra' : 'Lyrico · Sync cover & lyrics'}
+              >
+                <LyricoIcon className="w-5 h-5 text-emerald-300" />
+                <span className="text-[11px] font-semibold text-emerald-200 truncate w-full">
+                  Lyrico
                 </span>
               </button>
 
