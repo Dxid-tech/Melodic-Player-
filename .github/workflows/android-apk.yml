@@ -1,0 +1,68 @@
+name: Build Android APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      preview:
+        description: Build a separately installable preview
+        type: boolean
+        default: false
+  push:
+    branches: [ main, master ]
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Setup Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: 'platforms;android-35 build-tools;35.0.0'
+
+      - name: Install dependencies & build web bundle
+        run: |
+          npm install --legacy-peer-deps
+          npm run build
+          npx cap sync android
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Build Debug APK
+        working-directory: android
+        env:
+          PREVIEW: ${{ inputs.preview }}
+        run: |
+          if [ "$PREVIEW" = "true" ]; then
+            gradle assembleDebug --no-daemon --stacktrace -PmelodicPreview=true
+          else
+            gradle assembleDebug --no-daemon --stacktrace
+          fi
+
+      - name: Verify preview APK identity
+        if: ${{ inputs.preview }}
+        run: |
+          badging="$("$ANDROID_HOME/build-tools/35.0.0/aapt" dump badging android/app/build/outputs/apk/debug/app-debug.apk)"
+          echo "$badging" | grep -F "package: name='app.melodic.player.preview' versionCode='8' versionName='2.0.5-preview'"
+          echo "$badging" | grep -F "application-label:'Melodic Prueba'"
+
+      - name: Upload Melodic Android APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ inputs.preview && 'Melodic-Android-APK-Prueba' || 'Melodic-Android-APK' }}
+          path: android/app/build/outputs/apk/debug/app-debug.apk

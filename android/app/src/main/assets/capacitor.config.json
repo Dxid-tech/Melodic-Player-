@@ -1,0 +1,18 @@
+{
+	"appId": "app.melodic.player",
+	"appName": "Melodic",
+	"webDir": "dist",
+	"server": {
+		"androidScheme": "https",
+		"cleartext": true,
+		"allowNavigation": [
+			"*"
+		]
+	},
+	"android": {
+		"allowMixedContent": true,
+		"backgroundColor": "#070708",
+		"captureInput": true,
+		"webContentsDebuggingEnabled": true
+	}
+}

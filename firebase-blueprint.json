@@ -1,0 +1,358 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Authenticated Melodic user profile, preferences summary, and personal library IDs (PII isolated to owner).",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the owner."
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120,
+          "description": "Display name."
+        },
+        "handle": {
+          "type": "string",
+          "maxLength": 80,
+          "description": "User handle."
+        },
+        "tags": {
+          "type": "string",
+          "maxLength": 240,
+          "description": "Profile mood or genre tags."
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 254,
+          "description": "Owner email address (PII, owner-only read/write)."
+        },
+        "photoUrl": {
+          "type": "string",
+          "maxLength": 512,
+          "pattern": "^(https://.*|)$",
+          "description": "HTTPS avatar URL or empty string."
+        },
+        "lang": {
+          "type": "string",
+          "enum": ["system", "es", "en"],
+          "description": "Preferred UI language."
+        },
+        "accentColor": {
+          "type": "string",
+          "minLength": 7,
+          "maxLength": 7,
+          "pattern": "^#[0-9a-fA-F]{6}$",
+          "description": "Hex accent color."
+        },
+        "tasteGenres": {
+          "type": "array",
+          "description": "Selected music genres (max 20)."
+        },
+        "likedTrackIds": {
+          "type": "array",
+          "description": "Liked track IDs (max 500)."
+        },
+        "hiddenTrackIds": {
+          "type": "array",
+          "description": "Hidden track IDs (max 500)."
+        },
+        "hiddenAlbumKeys": {
+          "type": "array",
+          "description": "Hidden album keys (max 300)."
+        },
+        "totalPlays": {
+          "type": "integer",
+          "description": "Total play count."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of document creation."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of last update."
+        }
+      },
+      "required": [
+        "ownerId",
+        "name",
+        "handle",
+        "tags",
+        "lang",
+        "accentColor",
+        "tasteGenres",
+        "likedTrackIds",
+        "hiddenTrackIds",
+        "hiddenAlbumKeys",
+        "totalPlays",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "UserPlaylist": {
+      "title": "UserPlaylist",
+      "description": "Synced user playlist document stored in a per-user subcollection.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the owner."
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160,
+          "description": "Playlist name."
+        },
+        "desc": {
+          "type": "string",
+          "maxLength": 500,
+          "description": "Playlist description."
+        },
+        "trackCount": {
+          "type": "integer",
+          "description": "Number of synced tracks in the playlist."
+        },
+        "created": {
+          "type": "integer",
+          "description": "Client creation epoch milliseconds."
+        },
+        "tracks": {
+          "type": "array",
+          "description": "Compact track snapshots without binary/data blobs (max 200)."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of creation."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of last update."
+        }
+      },
+      "required": [
+        "ownerId",
+        "name",
+        "desc",
+        "trackCount",
+        "created",
+        "tracks",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "UserSettings": {
+      "title": "UserSettings",
+      "description": "Non-sensitive synced playback and display preferences (no tokens or cookies).",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the owner."
+        },
+        "platform": {
+          "type": "string",
+          "enum": ["youtube", "soundcloud", "spotify", "deezer", "yandex", "vk", "radio", "all"],
+          "description": "Default music platform."
+        },
+        "homeSourceFilter": {
+          "type": "string",
+          "enum": ["all", "local", "network"],
+          "description": "Home feed source filter."
+        },
+        "playerLayout": {
+          "type": "string",
+          "enum": ["standard", "vinyl", "big"],
+          "description": "Full player layout style."
+        },
+        "playerBg": {
+          "type": "string",
+          "enum": ["none", "tint", "unified", "cover", "color"],
+          "description": "Full player background style."
+        },
+        "visualizerEnabled": {
+          "type": "boolean",
+          "description": "Whether background visualizer is enabled."
+        },
+        "showPlatformTag": {
+          "type": "boolean",
+          "description": "Whether source platform badge is shown."
+        },
+        "restoreMode": {
+          "type": "string",
+          "enum": ["nothing", "track"],
+          "description": "Session restore mode."
+        },
+        "insertPos": {
+          "type": "string",
+          "enum": ["start", "end"],
+          "description": "Queue insert position."
+        },
+        "continueQueue": {
+          "type": "boolean",
+          "description": "Continue playback queue automatically."
+        },
+        "infinityQueue": {
+          "type": "boolean",
+          "description": "Infinite similar tracks queue."
+        },
+        "uiScale": {
+          "type": "integer",
+          "description": "UI scale percentage (80..140)."
+        },
+        "disableTabletLayout": {
+          "type": "boolean",
+          "description": "Force mobile layout on larger screens."
+        },
+        "reduceEffects": {
+          "type": "boolean",
+          "description": "Disable blur/glow effects for performance."
+        },
+        "eqEnabled": {
+          "type": "boolean",
+          "description": "Whether equalizer is enabled."
+        },
+        "eqPreset": {
+          "type": "string",
+          "enum": ["flat", "bass", "pop", "rock", "electronic", "vocal", "jazz", "custom"],
+          "description": "Active equalizer preset."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of creation."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of last update."
+        }
+      },
+      "required": [
+        "ownerId",
+        "platform",
+        "homeSourceFilter",
+        "playerLayout",
+        "playerBg",
+        "visualizerEnabled",
+        "showPlatformTag",
+        "restoreMode",
+        "insertPos",
+        "continueQueue",
+        "infinityQueue",
+        "uiScale",
+        "disableTabletLayout",
+        "reduceEffects",
+        "eqEnabled",
+        "eqPreset",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "UserSubscription": {
+      "title": "UserSubscription",
+      "description": "Synced remote artist, channel, album, or playlist subscription metadata.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the owner."
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200,
+          "description": "Subscription title."
+        },
+        "subtitle": {
+          "type": "string",
+          "maxLength": 200,
+          "description": "Optional subtitle or artist count."
+        },
+        "kind": {
+          "type": "string",
+          "enum": ["playlist", "artist", "album", "channel"],
+          "description": "Type of subscribed collection."
+        },
+        "platform": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40,
+          "description": "Source platform identifier."
+        },
+        "cover": {
+          "type": "string",
+          "maxLength": 600,
+          "pattern": "^(https://.*|)$",
+          "description": "HTTPS artwork URL or empty string."
+        },
+        "url": {
+          "type": "string",
+          "maxLength": 600,
+          "pattern": "^(https://.*|)$",
+          "description": "HTTPS source URL or empty string."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of creation."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of last update."
+        }
+      },
+      "required": [
+        "ownerId",
+        "title",
+        "subtitle",
+        "kind",
+        "platform",
+        "cover",
+        "url",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}/profile/{docId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Owner-only profile document (docId = 'info') containing display info, email PII, taste genres, liked/hidden IDs, and play count."
+    },
+    "/users/{userId}/playlists/{playlistId}": {
+      "schema": { "$ref": "#/entities/UserPlaylist" },
+      "description": "Owner-only synced playlists subcollection."
+    },
+    "/users/{userId}/settings/{docId}": {
+      "schema": { "$ref": "#/entities/UserSettings" },
+      "description": "Owner-only app preferences document (docId = 'preferences')."
+    },
+    "/users/{userId}/subscriptions/{subId}": {
+      "schema": { "$ref": "#/entities/UserSubscription" },
+      "description": "Owner-only synced remote subscriptions subcollection."
+    }
+  }
+}
