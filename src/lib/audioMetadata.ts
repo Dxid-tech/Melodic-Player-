@@ -786,11 +786,116 @@ function detectWavInfo(bytes: Uint8Array, fileSize = 0): { codec: string; durati
 }
 
 function detectOggCodec(bytes: Uint8Array): string {
-  const head = new TextDecoder('ascii').decode(bytes.subarray(0, Math.min(bytes.length, 256)));
-  if (head.includes('OpusHead')) return 'Opus · OGG';
-  if (head.includes('vorbis')) return 'Vorbis · OGG';
+  const head = new TextDecoder('ascii').decode(bytes.subarray(0, Math.min(bytes.length, 512)));
+  if (head.includes('OpusHead')) {
+    const idx = head.indexOf('OpusHead');
+    const parts = ['Opus · OGG'];
+    if (idx + 16 <= bytes.length) {
+      const ch = bytes[idx + 9];
+      const dv = new DataView(bytes.buffer, bytes.byteOffset + idx + 12, 4);
+      const sr = dv.getUint32(0, true);
+      if (sr >= 8000 && sr <= 192000) parts.push(`${(sr / 1000).toFixed(sr % 1000 === 0 ? 0 : 1)} kHz`);
+      if (ch === 1) parts.push('Mono');
+      else if (ch === 2) parts.push('Estéreo');
+    }
+    return parts.join(' · ');
+  }
+  if (head.includes('vorbis')) {
+    const idx = head.indexOf('\x01vorbis');
+    const parts = ['Vorbis · OGG'];
+    if (idx >= 0 && idx + 28 <= bytes.length) {
+      const ch = bytes[idx + 11];
+      const dv = new DataView(bytes.buffer, bytes.byteOffset + idx + 12, 4);
+      const sr = dv.getUint32(0, true);
+      if (sr >= 8000 && sr <= 192000) parts.push(`${(sr / 1000).toFixed(sr % 1000 === 0 ? 0 : 1)} kHz`);
+      if (ch === 1) parts.push('Mono');
+      else if (ch === 2) parts.push('Estéreo');
+    }
+    return parts.join(' · ');
+  }
   if (head.includes('FLAC')) return 'FLAC · OGG';
   return 'OGG';
+}
+
+function readIeee80Extended(bytes: Uint8Array, offset: number): number {
+  if (offset + 10 > bytes.length) return 0;
+  const exp = ((bytes[offset] & 0x7f) << 8) | bytes[offset + 1];
+  if (exp === 0) return 0;
+  const dv = new DataView(bytes.buffer, bytes.byteOffset + offset + 2, 8);
+  const hi = dv.getUint32(0);
+  const lo = dv.getUint32(4);
+  const mant = hi * 2 ** 32 + lo;
+  return mant * 2 ** (exp - 16383 - 63);
+}
+
+function detectAiffInfo(bytes: Uint8Array): { codec: string; duration?: number } {
+  const isAifc =
+    bytes.length >= 12 &&
+    String.fromCharCode(bytes[8], bytes[9], bytes[10], bytes[11]) === 'AIFC';
+  let pos = 12;
+  while (pos + 8 <= bytes.length) {
+    const id = String.fromCharCode(bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]);
+    const dv = new DataView(bytes.buffer, bytes.byteOffset + pos + 4, 4);
+    const size = dv.getUint32(0);
+    pos += 8;
+    if (id === 'COMM' && size >= 18 && pos + 18 <= bytes.length) {
+      const cdv = new DataView(bytes.buffer, bytes.byteOffset + pos, 18);
+      const channels = cdv.getUint16(0);
+      const frames = cdv.getUint32(2);
+      const bps = cdv.getUint16(6);
+      const sr = Math.round(readIeee80Extended(bytes, pos + 8));
+      const parts = [isAifc ? 'AIFF-C' : 'PCM · AIFF'];
+      if (bps >= 8 && bps <= 32) parts.push(`${bps}-bit`);
+      if (sr >= 8000 && sr <= 384000) parts.push(`${(sr / 1000).toFixed(sr % 1000 === 0 ? 0 : 1)} kHz`);
+      if (channels === 1) parts.push('Mono');
+      else if (channels === 2) parts.push('Estéreo');
+      const duration = sr > 0 && frames > 0 ? Math.round(frames / sr) : undefined;
+      return { codec: parts.join(' · '), duration };
+    }
+    pos += size + (size % 2);
+  }
+  return { codec: isAifc ? 'AIFF-C' : 'AIFF' };
+}
+
+function detectDsfInfo(bytes: Uint8Array): { codec: string; duration?: number } {
+  if (bytes.length < 80) return { codec: 'DSD · DSF' };
+  const fmtPos = 28;
+  if (String.fromCharCode(bytes[fmtPos], bytes[fmtPos + 1], bytes[fmtPos + 2], bytes[fmtPos + 3]) !== 'fmt ') {
+    return { codec: 'DSD · DSF' };
+  }
+  const dv = new DataView(bytes.buffer, bytes.byteOffset + fmtPos + 24, 24);
+  const channels = dv.getUint32(4, true);
+  const sr = dv.getUint32(8, true);
+  const sampleCountLo = dv.getUint32(16, true);
+  const sampleCountHi = dv.getUint32(20, true);
+  const totalSamples = sampleCountHi * 2 ** 32 + sampleCountLo;
+  const label =
+    sr >= 11289600
+      ? 'DSD256'
+      : sr >= 5644800
+      ? 'DSD128'
+      : sr >= 2822400
+      ? 'DSD64'
+      : 'DSD';
+  const parts = [`${label} · DSF`];
+  if (channels === 2) parts.push('Estéreo');
+  else if (channels === 1) parts.push('Mono');
+  const duration = sr > 0 && totalSamples > 0 ? Math.round(totalSamples / sr) : undefined;
+  return { codec: parts.join(' · '), duration };
+}
+
+function detectMatroskaCodec(bytes: Uint8Array, fileName: string): string {
+  const ascii = new TextDecoder('latin1').decode(bytes.subarray(0, Math.min(bytes.length, 32768)));
+  const isWebm = fileName.toLowerCase().endsWith('.webm') || fileName.toLowerCase().endsWith('.weba');
+  const container = isWebm ? 'WebM' : 'MKA';
+  if (ascii.includes('A_OPUS')) return `Opus · ${container}`;
+  if (ascii.includes('A_VORBIS')) return `Vorbis · ${container}`;
+  if (ascii.includes('A_FLAC')) return `FLAC · ${container}`;
+  if (ascii.includes('A_AAC')) return `AAC · ${container}`;
+  if (ascii.includes('A_ALAC')) return `ALAC · ${container}`;
+  if (ascii.includes('A_PCM')) return `PCM · ${container}`;
+  if (ascii.includes('A_MPEG/L3')) return `MP3 · ${container}`;
+  return container;
 }
 
 function detectMp4Codec(bytes: Uint8Array): string {
@@ -799,6 +904,8 @@ function detectMp4Codec(bytes: Uint8Array): string {
   if (ascii.includes('alac')) return 'ALAC · M4A';
   if (ascii.includes('fLaC')) return 'FLAC · M4A';
   if (ascii.includes('Opus')) return 'Opus · M4A';
+  if (ascii.includes('ec-3')) return 'E-AC-3 · M4A';
+  if (ascii.includes('ac-3')) return 'AC-3 · M4A';
   return 'AAC · M4A';
 }
 
@@ -951,6 +1058,53 @@ export async function extractAudioMetadata(
         meta.duration = await probeAudioDuration(file);
       }
       return meta;
+    }
+
+    if (
+      bytes[0] === 0x46 &&
+      bytes[1] === 0x4f &&
+      bytes[2] === 0x52 &&
+      bytes[3] === 0x4d &&
+      bytes[8] === 0x41 &&
+      bytes[9] === 0x49 &&
+      bytes[10] === 0x46
+    ) {
+      const aiffInfo = detectAiffInfo(bytes);
+      return {
+        codec: aiffInfo.codec,
+        duration: aiffInfo.duration || (options?.probeDurationFallback ? await probeAudioDuration(file) : undefined),
+      };
+    }
+
+    if (bytes[0] === 0x44 && bytes[1] === 0x53 && bytes[2] === 0x44 && bytes[3] === 0x20) {
+      const dsfInfo = detectDsfInfo(bytes);
+      return { codec: dsfInfo.codec, duration: dsfInfo.duration };
+    }
+
+    if (bytes[0] === 0x46 && bytes[1] === 0x52 && bytes[2] === 0x4d && bytes[3] === 0x38) {
+      return { codec: 'DSD · DFF' };
+    }
+
+    if (bytes[0] === 0x4d && bytes[1] === 0x41 && bytes[2] === 0x43 && bytes[3] === 0x20) {
+      return { codec: "APE · Monkey's Audio" };
+    }
+
+    if (bytes[0] === 0x77 && bytes[1] === 0x76 && bytes[2] === 0x70 && bytes[3] === 0x6b) {
+      return { codec: 'WavPack · WV' };
+    }
+
+    if (bytes[0] === 0x1a && bytes[1] === 0x45 && bytes[2] === 0xdf && bytes[3] === 0xa3) {
+      return {
+        codec: detectMatroskaCodec(bytes, file.name),
+        duration: options?.probeDurationFallback ? await probeAudioDuration(file) : undefined,
+      };
+    }
+
+    if (bytes[0] === 0x30 && bytes[1] === 0x26 && bytes[2] === 0xb2 && bytes[3] === 0x75) {
+      return {
+        codec: 'WMA · ASF',
+        duration: options?.probeDurationFallback ? await probeAudioDuration(file) : undefined,
+      };
     }
 
     const dur = options?.probeDurationFallback ? await probeAudioDuration(file) : undefined;

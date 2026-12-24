@@ -7,8 +7,8 @@ android {
         applicationId "app.melodic.player"
         minSdkVersion rootProject.ext.minSdkVersion
         targetSdkVersion rootProject.ext.targetSdkVersion
-        versionCode (project.findProperty("melodicPreview") == "true" ? 8 : 7)
-        versionName (project.findProperty("melodicPreview") == "true" ? "2.0.5-preview" : "2.0.5")
+        versionCode (project.findProperty("melodicPreview") == "true" ? 10 : 9)
+        versionName (project.findProperty("melodicPreview") == "true" ? "2.0.8-preview" : "2.0.8")
         manifestPlaceholders = [
             melodicAppLabel: "@string/app_name",
             melodicActivityLabel: "@string/title_activity_main"

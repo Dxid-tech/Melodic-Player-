@@ -34,7 +34,14 @@ import { SmartMixModal } from './SmartMixModal';
 import { COVER_ARTWORKS } from '../data/catalog';
 import { formatTime, resolveTrackCover, upgradeCoverUrl } from '../lib/importers';
 import { triggerBrowserDownload } from '../lib/folderStorage';
-import { createCalmTapHandler } from '../lib/touchGuard';
+import { createCalmTapHandler, createTapAndLongPressHandlers } from '../lib/touchGuard';
+import { RenameItemModal } from './RenameItemModal';
+import {
+  LIBRARY_LABELS_EVENT,
+  readLibraryLabels,
+  saveLibraryLabel,
+  summarizeCollectionCharacteristics,
+} from '../lib/libraryLabels';
 import { resolveLanguage, translate } from '../i18n';
 import type {
   HomeSourceFilter,
@@ -83,6 +90,7 @@ interface HomeViewProps {
   onOpenSpeedDialSettings?: () => void;
   onOpenPlaylist?: (playlistId: string) => void;
   onOpenArtist?: (artistName: string, tracks: Track[]) => void;
+  onRenamePlaylist?: (playlistId: string, name: string) => void;
   homeHeroImage?: string;
   homeHeaderImage?: string;
   youtubeActive?: boolean;
@@ -189,6 +197,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
   onOpenSpeedDialSettings,
   onOpenPlaylist,
   onOpenArtist,
+  onRenamePlaylist,
   youtubeActive = false,
   customBgActive = false,
   onUploadHomeHero,
@@ -211,11 +220,28 @@ export const HomeView: React.FC<HomeViewProps> = ({
   const [collectionMenu, setCollectionMenu] = useState<{
     kind: 'mix' | 'sub';
     title: string;
+    originalTitle?: string;
     subtitle?: string;
     cover?: string;
     tracks?: Track[];
     sub?: RemoteCollection;
+    playlistId?: string;
+    albumKey?: string;
+    renameKind?: 'playlist' | 'album';
   } | null>(null);
+  const [renameTarget, setRenameTarget] = useState<{
+    kind: 'playlist' | 'album';
+    key: string;
+    originalTitle: string;
+    playlistId?: string;
+  } | null>(null);
+  const [customLabels, setCustomLabels] = useState<Record<string, string>>(() => readLibraryLabels());
+
+  useEffect(() => {
+    const sync = () => setCustomLabels(readLibraryLabels());
+    window.addEventListener(LIBRARY_LABELS_EVENT, sync);
+    return () => window.removeEventListener(LIBRARY_LABELS_EVENT, sync);
+  }, []);
   const headerMenuRef = useRef<HTMLDivElement | null>(null);
   const railRefs = useRef<Record<string, HTMLDivElement | null>>({});
   const [activeReleaseIdx, setActiveReleaseIdx] = useState(0);
@@ -1199,7 +1225,10 @@ export const HomeView: React.FC<HomeViewProps> = ({
         key={`${keyPrefix}_${tr.id}_${idx}`}
         role="button"
         tabIndex={0}
-        {...createCalmTapHandler(() => onPlayQueue(pool, idx))}
+        {...createTapAndLongPressHandlers(
+          () => onPlayQueue(pool, idx),
+          () => onOpenContext(tr)
+        )}
         className={`group relative w-[43vw] max-w-[192px] sm:w-[184px] aspect-square shrink-0 snap-start rounded-[20px] overflow-hidden bg-zinc-900 border transition-all cursor-pointer select-none shadow-lg ${
           active ? 'ring-2 border-transparent' : 'border-white/[0.08] hover:border-white/25'
         }`}
@@ -1297,12 +1326,12 @@ export const HomeView: React.FC<HomeViewProps> = ({
     <div className="space-y-4 sm:space-y-6 pb-8 min-w-0 max-w-full">
       {/* Full-Bleed Single Release Hero reaching top edge; Melodic logo top-left & 3-dots + Equalizer top-right */}
       <div className="relative -mx-4 sm:-mx-8 overflow-x-clip">
-        {/* Subtle transparent accent-tinted top header fade */}
+        {/* Subtle whitish pearlescent top header fade */}
         <div
           className="absolute top-0 inset-x-0 z-20 h-28 pointer-events-none"
           style={{
             background:
-              'linear-gradient(180deg, rgba(5,5,7,0.68) 0%, color-mix(in srgb, var(--accent) 12%, rgba(5,5,7,0.34)) 42%, transparent 100%)',
+              'linear-gradient(180deg, rgba(255,255,255,0.22) 0%, rgba(244,247,255,0.10) 40%, transparent 100%)',
           }}
           aria-hidden="true"
         />
@@ -1654,9 +1683,9 @@ export const HomeView: React.FC<HomeViewProps> = ({
                         className="absolute inset-0 pointer-events-none"
                         style={{
                           WebkitMaskImage:
-                            'linear-gradient(to bottom, transparent 0%, rgba(0,0,0,0.45) 7%, #000 18%, #000 48%, rgba(0,0,0,0.8) 64%, rgba(0,0,0,0.38) 79%, rgba(0,0,0,0.12) 91%, transparent 100%)',
+                            'linear-gradient(to bottom, rgba(0,0,0,0.08) 0%, rgba(0,0,0,0.52) 9%, #000 20%, #000 50%, rgba(0,0,0,0.82) 66%, rgba(0,0,0,0.42) 81%, rgba(0,0,0,0.14) 93%, transparent 100%)',
                           maskImage:
-                            'linear-gradient(to bottom, transparent 0%, rgba(0,0,0,0.45) 7%, #000 18%, #000 48%, rgba(0,0,0,0.8) 64%, rgba(0,0,0,0.38) 79%, rgba(0,0,0,0.12) 91%, transparent 100%)',
+                            'linear-gradient(to bottom, rgba(0,0,0,0.08) 0%, rgba(0,0,0,0.52) 9%, #000 20%, #000 50%, rgba(0,0,0,0.82) 66%, rgba(0,0,0,0.42) 81%, rgba(0,0,0,0.14) 93%, transparent 100%)',
                         }}
                       >
                         <CoverArt
@@ -1668,12 +1697,14 @@ export const HomeView: React.FC<HomeViewProps> = ({
                         />
                       </div>
 
-                      {/* Soft top scrim gradient for seamless top fade & floating header legibility */}
+                      {/* Soft frosted whitish top edge gradient */}
                       <div
-                        className="absolute inset-x-0 top-0 h-32 bg-gradient-to-b from-black/75 via-black/34 to-transparent backdrop-blur-[2px] pointer-events-none"
+                        className="absolute inset-x-0 top-0 h-32 backdrop-blur-[3px] pointer-events-none"
                         style={{
-                          WebkitMaskImage: 'linear-gradient(to bottom, #000 0%, #000 44%, transparent 100%)',
-                          maskImage: 'linear-gradient(to bottom, #000 0%, #000 44%, transparent 100%)',
+                          background:
+                            'linear-gradient(to bottom, rgba(255,255,255,0.28) 0%, rgba(248,250,255,0.14) 44%, transparent 100%)',
+                          WebkitMaskImage: 'linear-gradient(to bottom, #000 0%, #000 48%, transparent 100%)',
+                          maskImage: 'linear-gradient(to bottom, #000 0%, #000 48%, transparent 100%)',
                         }}
                       />
                       {/* Bell-feathered bottom blur: peaks around the dissolve zone and tapers to transparent at the edge */}
@@ -1686,12 +1717,12 @@ export const HomeView: React.FC<HomeViewProps> = ({
                             'linear-gradient(to bottom, transparent 0%, rgba(0,0,0,0.34) 26%, rgba(0,0,0,0.72) 56%, rgba(0,0,0,0.24) 84%, transparent 100%)',
                         }}
                       />
-                      {/* Translucent legibility scrim that fades back to transparent so particles show through */}
+                      {/* Soft legibility cushion behind white title + whitish frosted mist at bottom edge */}
                       <div
                         className="absolute inset-x-0 bottom-0 h-[66%] pointer-events-none"
                         style={{
                           background:
-                            'linear-gradient(to bottom, transparent 0%, rgba(5,5,7,0.34) 30%, rgba(5,5,7,0.74) 68%, rgba(5,5,7,0.52) 88%, transparent 100%)',
+                            'linear-gradient(to bottom, transparent 0%, rgba(12,12,16,0.26) 32%, rgba(24,24,30,0.44) 58%, rgba(235,240,252,0.18) 84%, rgba(255,255,255,0.24) 94%, transparent 100%)',
                         }}
                       />
 
@@ -1763,7 +1794,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
                   className="absolute inset-0 pointer-events-none"
                   style={{
                     background:
-                      'linear-gradient(to bottom, rgba(5,5,7,0.66) 0%, rgba(5,5,7,0.16) 28%, rgba(5,5,7,0.22) 55%, rgba(5,5,7,0.62) 84%, transparent 100%)',
+                      'linear-gradient(to bottom, rgba(255,255,255,0.24) 0%, rgba(255,255,255,0.06) 24%, rgba(16,16,22,0.24) 58%, rgba(235,240,252,0.18) 86%, rgba(255,255,255,0.22) 94%, transparent 100%)',
                   }}
                 />
                 <div className="relative z-10 min-w-0">
@@ -1806,7 +1837,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
                   className="absolute inset-0 pointer-events-none"
                   style={{
                     background:
-                      'linear-gradient(to bottom, rgba(5,5,7,0.58) 0%, transparent 34%, transparent 56%, rgba(5,5,7,0.52) 100%)',
+                      'linear-gradient(to bottom, rgba(255,255,255,0.24) 0%, transparent 34%, transparent 56%, rgba(255,255,255,0.22) 100%)',
                   }}
                 />
               </>
@@ -2212,14 +2243,24 @@ export const HomeView: React.FC<HomeViewProps> = ({
                 key={`rand_art_${artist.key}`}
                 role="button"
                 tabIndex={0}
-                {...createCalmTapHandler(() => {
-                  if (onOpenArtist) {
-                    onOpenArtist(artist.name, artist.tracks);
-                  } else {
-                    onPlayQueue(artist.tracks, 0);
-                  }
-                })}
-                className="snap-start shrink-0 w-[120px] sm:w-[136px] flex flex-col items-center cursor-pointer group active:scale-[0.97] transition-transform"
+                {...createTapAndLongPressHandlers(
+                  () => {
+                    if (onOpenArtist) {
+                      onOpenArtist(artist.name, artist.tracks);
+                    } else {
+                      onPlayQueue(artist.tracks, 0);
+                    }
+                  },
+                  () =>
+                    setCollectionMenu({
+                      kind: 'mix',
+                      title: artist.name,
+                      subtitle: `${artist.tracks.length} ${translate(lang, 'tracks')}`,
+                      cover: artist.track?.cover,
+                      tracks: artist.tracks,
+                    })
+                )}
+                className="snap-start shrink-0 w-[120px] sm:w-[136px] flex flex-col items-center cursor-pointer group active:scale-[0.97] transition-transform select-none"
               >
                 <div className="w-[120px] h-[120px] sm:w-[136px] sm:h-[136px] rounded-full overflow-hidden bg-zinc-900 border border-white/[0.08] shadow-md">
                   <CoverArt
@@ -2264,8 +2305,24 @@ export const HomeView: React.FC<HomeViewProps> = ({
                 key={`rand_alb_${alb.key}`}
                 role="button"
                 tabIndex={0}
-                {...createCalmTapHandler(() => onPlayQueue(alb.tracks, 0))}
-                className="relative snap-start shrink-0 w-[72vw] max-w-[280px] h-[82px] rounded-xl overflow-hidden bg-zinc-950 border border-white/[0.06] cursor-pointer active:scale-[0.985] transition-transform flex items-center gap-3 p-2.5"
+                {...createTapAndLongPressHandlers(
+                  () => onPlayQueue(alb.tracks, 0),
+                  () => {
+                    const origTitle = alb.title || alb.key;
+                    const displayTitle = customLabels[`alb_${origTitle}`]?.trim() || origTitle;
+                    setCollectionMenu({
+                      kind: 'mix',
+                      title: displayTitle,
+                      originalTitle: origTitle,
+                      subtitle: `${alb.artist || ''} · ${alb.tracks.length} ${translate(lang, 'tracks')}`,
+                      cover: alb.cover,
+                      tracks: alb.tracks,
+                      albumKey: `alb_${origTitle}`,
+                      renameKind: 'album',
+                    });
+                  }
+                )}
+                className="relative snap-start shrink-0 w-[72vw] max-w-[280px] h-[82px] rounded-xl overflow-hidden bg-zinc-950 border border-white/[0.06] cursor-pointer active:scale-[0.985] transition-transform flex items-center gap-3 p-2.5 select-none"
               >
                 <img
                   src={upgradeCoverUrl(alb.cover)}
@@ -2361,8 +2418,11 @@ export const HomeView: React.FC<HomeViewProps> = ({
                 key={`top_row_${tr.id}`}
                 role="button"
                 tabIndex={0}
-                {...createCalmTapHandler(() => onPlayQueue(mostPlayedPool, idx))}
-                className="flex items-center gap-3 px-1.5 py-2 rounded-xl hover:bg-white/[0.06] active:bg-white/[0.1] cursor-pointer transition-colors"
+                {...createTapAndLongPressHandlers(
+                  () => onPlayQueue(mostPlayedPool, idx),
+                  () => onOpenContext(tr)
+                )}
+                className="flex items-center gap-3 px-1.5 py-2 rounded-xl hover:bg-white/[0.06] active:bg-white/[0.1] cursor-pointer transition-colors select-none"
               >
                 <div className="w-12 h-12 rounded-lg overflow-hidden bg-zinc-900 shrink-0 border border-white/[0.06]">
                   <CoverArt track={tr} alt={tr.title} className="w-full h-full" rounded="rounded-lg" />
@@ -2490,7 +2550,22 @@ export const HomeView: React.FC<HomeViewProps> = ({
                           key={`${card.kind}_${card.key}`}
                           role="button"
                           tabIndex={0}
-                          {...createCalmTapHandler(handleTap)}
+                          {...createTapAndLongPressHandlers(handleTap, () => {
+                            if (card.kind === 'track' && card.track) {
+                              onOpenContext(card.track);
+                            } else {
+                              setCollectionMenu({
+                                kind: 'mix',
+                                title: card.title,
+                                originalTitle: card.title,
+                                subtitle: `${card.tracks.length} ${translate(lang, 'tracks')}`,
+                                cover: card.cover,
+                                tracks: card.tracks,
+                                playlistId: card.kind === 'playlist' ? card.playlistId : undefined,
+                                renameKind: card.kind === 'playlist' ? 'playlist' : undefined,
+                              });
+                            }
+                          })}
                           className="group relative aspect-square rounded-[20px] overflow-hidden bg-zinc-900 border border-white/[0.08] hover:border-white/25 transition-all cursor-pointer select-none shadow-md"
                           style={{ touchAction: 'pan-x pan-y' }}
                         >
@@ -2777,14 +2852,14 @@ export const HomeView: React.FC<HomeViewProps> = ({
             className="w-full max-w-md rounded-3xl bg-[#141417] border border-white/15 p-4 space-y-2 shadow-2xl"
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="flex items-center gap-3 pb-2 border-b border-white/10">
-              <div className="w-12 h-12 rounded-xl overflow-hidden bg-zinc-900 shrink-0 border border-white/10">
+            <div className="flex items-start gap-3 pb-2.5 border-b border-white/10">
+              <div className="w-14 h-14 rounded-2xl overflow-hidden bg-zinc-900 shrink-0 border border-white/10">
                 <CoverArt
                   track={collectionMenu.tracks?.[0]}
                   src={collectionMenu.cover}
                   alt={collectionMenu.title}
                   className="w-full h-full"
-                  rounded="rounded-xl"
+                  rounded="rounded-2xl"
                 />
               </div>
               <div className="min-w-0 flex-1">
@@ -2792,6 +2867,29 @@ export const HomeView: React.FC<HomeViewProps> = ({
                 {collectionMenu.subtitle && (
                   <p className="text-xs text-zinc-400 truncate mt-0.5">{collectionMenu.subtitle}</p>
                 )}
+                {collectionMenu.tracks && collectionMenu.tracks.length > 0 && (() => {
+                  const chars = summarizeCollectionCharacteristics(collectionMenu.tracks, es);
+                  return (
+                    <div className="flex flex-wrap items-center gap-1 mt-2">
+                      <span className="px-2 py-0.5 rounded-md bg-white/[0.07] text-[10px] font-semibold text-zinc-200 font-mono-tabular">
+                        {chars.trackCount} {es ? 'pistas' : 'tracks'}
+                      </span>
+                      {chars.totalDurationLabel && (
+                        <span className="px-2 py-0.5 rounded-md bg-white/[0.07] text-[10px] font-semibold text-zinc-200 font-mono-tabular">
+                          {chars.totalDurationLabel}
+                        </span>
+                      )}
+                      {chars.codecSummary.map((c) => (
+                        <span
+                          key={c}
+                          className="px-2 py-0.5 rounded-md bg-sky-500/15 text-[10px] font-bold text-sky-300 font-mono-tabular"
+                        >
+                          {c}
+                        </span>
+                      ))}
+                    </div>
+                  );
+                })()}
               </div>
               <button
                 type="button"
@@ -2802,6 +2900,34 @@ export const HomeView: React.FC<HomeViewProps> = ({
                 <X className="w-4 h-4" />
               </button>
             </div>
+
+            {collectionMenu.renameKind && (
+              <button
+                type="button"
+                onClick={() => {
+                  const item = collectionMenu;
+                  setCollectionMenu(null);
+                  setRenameTarget({
+                    kind: item.renameKind!,
+                    key: item.albumKey || `pl_${item.playlistId || ''}`,
+                    originalTitle: item.originalTitle || item.title,
+                    playlistId: item.playlistId,
+                  });
+                }}
+                className="w-full px-3.5 py-3 rounded-2xl hover:bg-white/10 text-sm font-medium text-white flex items-center gap-3 text-left transition-colors"
+              >
+                <Pencil className="w-4 h-4 shrink-0 mix-neon-icon" />
+                <span>
+                  {collectionMenu.renameKind === 'playlist'
+                    ? es
+                      ? 'Cambiar nombre de playlist'
+                      : 'Rename playlist'
+                    : es
+                    ? 'Cambiar nombre de álbum'
+                    : 'Rename album'}
+                </span>
+              </button>
+            )}
 
             {collectionMenu.kind === 'mix' && collectionMenu.tracks && collectionMenu.tracks.length > 0 && (
               <>
@@ -2967,6 +3093,54 @@ export const HomeView: React.FC<HomeViewProps> = ({
         }}
         onSavePlaylist={onCreateSmartPlaylist}
         onToast={onToast}
+      />
+
+      <RenameItemModal
+        isOpen={Boolean(renameTarget)}
+        es={es}
+        title={
+          renameTarget?.kind === 'playlist'
+            ? es
+              ? 'Cambiar nombre de playlist'
+              : 'Rename playlist'
+            : es
+            ? 'Cambiar nombre de álbum'
+            : 'Rename album'
+        }
+        initialValue={
+          renameTarget
+            ? customLabels[renameTarget.key] || renameTarget.originalTitle
+            : ''
+        }
+        placeholder={renameTarget?.originalTitle}
+        accentColor={accentColor}
+        canRestore={Boolean(renameTarget && renameTarget.kind === 'album' && customLabels[renameTarget.key])}
+        onRestore={() => {
+          if (renameTarget) setCustomLabels(saveLibraryLabel(renameTarget.key, ''));
+          setRenameTarget(null);
+          onToast?.(es ? 'Nombre original restaurado' : 'Original name restored');
+        }}
+        onSave={(next) => {
+          const trimmed = next.trim();
+          if (renameTarget?.kind === 'playlist' && renameTarget.playlistId && onRenamePlaylist && trimmed) {
+            onRenamePlaylist(renameTarget.playlistId, trimmed);
+            saveLibraryLabel(renameTarget.key, '');
+            onToast?.(es ? `Playlist renombrada a "${trimmed}"` : `Playlist renamed to "${trimmed}"`);
+          } else if (renameTarget?.kind === 'album') {
+            setCustomLabels(saveLibraryLabel(renameTarget.key, trimmed));
+            onToast?.(
+              trimmed
+                ? es
+                  ? `Álbum renombrado a "${trimmed}"`
+                  : `Album renamed to "${trimmed}"`
+                : es
+                ? 'Nombre original restaurado'
+                : 'Original name restored'
+            );
+          }
+          setRenameTarget(null);
+        }}
+        onClose={() => setRenameTarget(null)}
       />
     </div>
   );

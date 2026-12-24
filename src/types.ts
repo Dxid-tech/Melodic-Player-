@@ -21,7 +21,7 @@ export type LibrarySubtab =
   | 'favorites'
   | 'playlists'
   | 'explorer';
-export type SearchChip = 'all' | 'tracks' | 'albums' | 'artists' | 'playlists';
+export type SearchChip = 'all' | 'tracks' | 'albums' | 'artists' | 'playlists' | 'channels';
 export type SortMode = 'recent' | 'alpha' | 'count';
 export type RepeatMode = 'off' | 'all' | 'one';
 export type PlayerLayout = 'standard' | 'vinyl' | 'big';
@@ -270,9 +270,45 @@ export interface SpeedDialItem {
 }
 
 export interface RemoteCollection {
-  kind: 'playlist' | 'artist';
+  kind: 'playlist' | 'artist' | 'channel';
   id: string;
   title: string;
   subtitle: string;
   cover: string;
+}
+
+export type YouTubeChannelTabId = 'videos' | 'shorts' | 'streams' | 'playlists' | 'about';
+
+export interface YouTubeChannelSummary {
+  id: string;
+  title: string;
+  handle?: string;
+  subtitle?: string;
+  subscribers?: string;
+  videoCount?: string;
+  cover: string;
+  banner?: string;
+  description?: string;
+  verified?: boolean;
+  joinedText?: string;
+  country?: string;
+  url?: string;
+}
+
+export interface YouTubeChannelPlaylist {
+  id: string;
+  title: string;
+  subtitle?: string;
+  cover: string;
+  videoCount?: string;
+}
+
+export interface YouTubeChannelContentResponse {
+  channel: YouTubeChannelSummary | null;
+  tab: YouTubeChannelTabId;
+  items: Track[];
+  playlists: YouTubeChannelPlaylist[];
+  continuation?: string | null;
+  hasMore: boolean;
+  availableTabs?: YouTubeChannelTabId[];
 }

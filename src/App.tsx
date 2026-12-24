@@ -29,6 +29,9 @@ import {
   X,
 } from 'lucide-react';
 import { CoverArt } from './components/CoverArt';
+import { ShareTrackModal } from './components/ShareTrackModal';
+import { YouTubeChannelModal } from './components/YouTubeChannelModal';
+import { isYouTubeChannelId, parseYouTubeChannelQuery } from './lib/youtubeChannels';
 import { syncStreamingPlugin } from './lib/streamingPlugins';
 import {
   EMPTY_YTM_STATUS,
@@ -162,6 +165,7 @@ import type {
   UserProfile,
   GoogleAccount,
   RemoteCollection,
+  YouTubeChannelSummary,
 } from './types';
 import { HomeView } from './components/HomeView';
 import { SearchView } from './components/SearchView';
@@ -360,6 +364,12 @@ export default function App() {
   const [infinityLoading, setInfinityLoading] = useState(false);
   const [ytBlocked, setYtBlocked] = useState(false);
   const [currentCodec, setCurrentCodec] = useState('');
+  const [shareModalTrack, setShareModalTrack] = useState<Track | null>(null);
+  const [openYtChannel, setOpenYtChannel] = useState<YouTubeChannelSummary | null>(null);
+  const [ytChannelResults, setYtChannelResults] = useState<YouTubeChannelSummary[]>([]);
+  const [ytChannelCont, setYtChannelCont] = useState<string | null>(null);
+  const [ytChannelHasMore, setYtChannelHasMore] = useState(false);
+  const [ytChannelLoading, setYtChannelLoading] = useState(false);
 
   // User Library & Catalog
   const [likedTrackIds, setLikedTrackIds] = useState<Set<string>>(
@@ -1153,61 +1163,9 @@ export default function App() {
     };
   }, []);
 
-  const shareTrackSafely = useCallback(
-    async (t: Track) => {
-      const text = `${t.title} — ${t.artist}`;
-      const ytId = extractYouTubeId(t.youtubeId || t.src);
-      const url = ytId
-        ? `https://music.youtube.com/watch?v=${ytId}`
-        : t.src.startsWith('http')
-        ? t.src
-        : '';
-      const full = url ? `${text}\n${url}` : text;
-
-      if (navigator.share) {
-        try {
-          await navigator.share({ title: t.title, text, url: url || undefined });
-          return;
-        } catch (err) {
-          if (err instanceof DOMException && err.name === 'AbortError') {
-            return;
-          }
-        }
-      }
-
-      try {
-        if (navigator.clipboard?.writeText) {
-          await navigator.clipboard.writeText(full);
-          showToast(resolveLanguage(lang) === 'es' ? 'Copiado' : 'Copied');
-          return;
-        }
-      } catch {
-        // Fallback when document lacks focus or clipboard permission is denied
-      }
-
-      try {
-        const ta = document.createElement('textarea');
-        ta.value = full;
-        ta.setAttribute('readonly', '');
-        ta.style.position = 'fixed';
-        ta.style.left = '-9999px';
-        ta.style.opacity = '0';
-        document.body.appendChild(ta);
-        ta.select();
-        const ok = document.execCommand('copy');
-        ta.remove();
-        if (ok) {
-          showToast(resolveLanguage(lang) === 'es' ? 'Copiado' : 'Copied');
-          return;
-        }
-      } catch {
-        // Ignore clipboard denial
-      }
-
-      showToast(resolveLanguage(lang) === 'es' ? 'No se pudo copiar al portapapeles' : 'Unable to copy to clipboard');
-    },
-    [lang, showToast]
-  );
+  const shareTrackSafely = useCallback((t: Track) => {
+    setShareModalTrack(t);
+  }, []);
 
   // Combined catalog
   const allTracks = useMemo(() => {
@@ -2681,6 +2639,80 @@ export default function App() {
     };
   }, [searchQuery, searchChip, searchRefreshTick]);
 
+  // YouTube Channels search (Namida-style channel explorer)
+  useEffect(() => {
+    const q = String(searchQuery || '').trim();
+    const wantsChannels =
+      Boolean(q) && (searchChip === 'channels' || searchChip === 'all' || Boolean(parseYouTubeChannelQuery(q)));
+    if (!wantsChannels) {
+      setYtChannelResults([]);
+      setYtChannelCont(null);
+      setYtChannelHasMore(false);
+      setYtChannelLoading(false);
+      return;
+    }
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    setYtChannelLoading(true);
+    const timer = window.setTimeout(async () => {
+      const data = await safeApiFetchJson<{
+        items?: YouTubeChannelSummary[];
+        continuation?: string | null;
+        hasMore?: boolean;
+      }>(
+        `/api/yt-channel/search?q=${encodeURIComponent(q)}`,
+        { signal: controller?.signal, timeoutMs: 9500 }
+      );
+      if (controller?.signal.aborted) return;
+      setYtChannelResults(Array.isArray(data?.items) ? data!.items! : []);
+      setYtChannelCont(data?.continuation || null);
+      setYtChannelHasMore(Boolean(data?.hasMore && data?.continuation));
+      setYtChannelLoading(false);
+    }, searchChip === 'channels' ? 220 : 380);
+    return () => {
+      window.clearTimeout(timer);
+      controller?.abort();
+    };
+  }, [searchQuery, searchChip, searchRefreshTick]);
+
+  const handleLoadMoreYtChannels = useCallback(async () => {
+    if (!ytChannelCont || ytChannelLoading) return;
+    setYtChannelLoading(true);
+    try {
+      const data = await safeApiFetchJson<{
+        items?: YouTubeChannelSummary[];
+        continuation?: string | null;
+        hasMore?: boolean;
+      }>(
+        `/api/yt-channel/search?continuation=${encodeURIComponent(ytChannelCont)}`,
+        { timeoutMs: 9500 }
+      );
+      const incoming = Array.isArray(data?.items) ? data!.items! : [];
+      setYtChannelResults((prev) => {
+        const seen = new Set(prev.map((c) => c.id));
+        return [...prev, ...incoming.filter((c) => c.id && !seen.has(c.id))];
+      });
+      setYtChannelCont(data?.continuation || null);
+      setYtChannelHasMore(Boolean(data?.hasMore && data?.continuation && incoming.length > 0));
+    } finally {
+      setYtChannelLoading(false);
+    }
+  }, [ytChannelCont, ytChannelLoading]);
+
+  const handleOpenYouTubeChannel = useCallback((channelOrRef: YouTubeChannelSummary | string) => {
+    if (typeof channelOrRef === 'string') {
+      const ref = channelOrRef.trim();
+      if (!ref) return;
+      setOpenYtChannel({
+        id: ref,
+        title: ref.startsWith('@') ? ref : 'YouTube',
+        cover: '',
+        subtitle: 'Cargando canal…',
+      });
+      return;
+    }
+    setOpenYtChannel(channelOrRef);
+  }, []);
+
   const searchDisplayTracks = useMemo(() => {
     const q = String(searchQuery || '').trim().toLowerCase();
     const localFiltered = allTracks.filter((t) => {
@@ -3010,8 +3042,8 @@ export default function App() {
       return;
     }
 
-    // 4. M3U / M3U8 link
-    if (/\.m3u8?(\?|$)/i.test(url) || /m3u/i.test(url)) {
+    // 4. M3U / M3U8 / PLS link
+    if (/\.(m3u8?|pls)(\?|$)/i.test(url) || /\/(listen\.pls|playlist\.m3u)/i.test(url)) {
       try {
         const apiJson = await safeApiFetchJson<{ text?: string }>('/api/fetch-text', {
           method: 'POST',
@@ -3021,24 +3053,51 @@ export default function App() {
         });
         const text = apiJson?.text ?? (await fetchTextClient(url));
         if (!text) {
-          const msg = resolveLanguage(lang) === 'es' ? 'No se pudo cargar el M3U' : 'Could not load M3U';
+          const msg = resolveLanguage(lang) === 'es' ? 'No se pudo cargar la lista del stream' : 'Could not load stream playlist';
           setImportLinkError(msg);
           showToast(msg);
           return;
         }
-        const tracks = parseM3uContent(text);
+        const isPls = /\.pls(\?|$)/i.test(url) || /^\s*\[playlist\]/im.test(text);
+        let tracks: Track[] = [];
+        if (isPls) {
+          const lines = text.split(/\r?\n/);
+          const files = new Map<string, string>();
+          const titles = new Map<string, string>();
+          for (const rawLine of lines) {
+            const line = rawLine.trim();
+            const fMatch = line.match(/^File(\d+)\s*=\s*(https?:\/\/\S+)/i);
+            if (fMatch) files.set(fMatch[1], fMatch[2].trim());
+            const tMatch = line.match(/^Title(\d+)\s*=\s*(.+)$/i);
+            if (tMatch) titles.set(tMatch[1], tMatch[2].trim());
+          }
+          let idx = 0;
+          files.forEach((streamUrl, key) => {
+            tracks.push({
+              id: `pls_${Date.now()}_${idx++}`,
+              title: titles.get(key) || titleOpt?.trim() || derivePlaylistNameFromFile(url, 'Radio Stream'),
+              artist: artistOpt?.trim() || 'Stream',
+              album: 'Radio',
+              platform: 'radio',
+              src: streamUrl,
+              duration: 0,
+            });
+          });
+        } else {
+          tracks = parseM3uContent(text);
+        }
         if (tracks.length) {
-          const playlistName = extractM3uPlaylistName(text) || derivePlaylistNameFromFile(url, 'M3U Import');
+          const playlistName = extractM3uPlaylistName(text) || derivePlaylistNameFromFile(url, isPls ? 'PLS Stream' : 'M3U Import');
           createPlaylist(playlistName, '', tracks);
           startPlaybackQueue(tracks, 0);
           setActiveSheet(null);
           showToast(`${playlistName}: ${tracks.length}`);
           return;
         }
-        setImportLinkError(resolveLanguage(lang) === 'es' ? 'El archivo M3U no contiene pistas válidas' : 'No valid tracks in M3U');
+        setImportLinkError(resolveLanguage(lang) === 'es' ? 'La lista no contiene streams válidos' : 'No valid streams in playlist');
         return;
       } catch {
-        setImportLinkError(resolveLanguage(lang) === 'es' ? 'Error al descargar M3U' : 'Failed to fetch M3U');
+        setImportLinkError(resolveLanguage(lang) === 'es' ? 'Error al descargar la lista del stream' : 'Failed to fetch stream playlist');
         return;
       }
     }
@@ -3083,14 +3142,54 @@ export default function App() {
     }
 
     // 6. Direct Audio / Radio stream URL
-    const fallbackName = decodeURIComponent(url.split('/').pop()?.split('?')[0] || 'Stream');
+    const cleanStreamUrl = url.trim();
+    const urlPathLower = cleanStreamUrl.split('?')[0].split('#')[0].toLowerCase();
+    const inferredMime = urlPathLower.endsWith('.flac')
+      ? 'audio/flac'
+      : urlPathLower.endsWith('.ogg') || urlPathLower.endsWith('.oga')
+      ? 'audio/ogg'
+      : urlPathLower.endsWith('.opus')
+      ? 'audio/opus'
+      : urlPathLower.endsWith('.aac') || urlPathLower.endsWith('.aacp')
+      ? 'audio/aac'
+      : urlPathLower.endsWith('.m4a') || urlPathLower.endsWith('.mp4')
+      ? 'audio/mp4'
+      : urlPathLower.endsWith('.wav')
+      ? 'audio/wav'
+      : urlPathLower.endsWith('.mp3')
+      ? 'audio/mpeg'
+      : undefined;
+    const inferredCodec = urlPathLower.endsWith('.flac')
+      ? 'FLAC'
+      : urlPathLower.endsWith('.ogg') || urlPathLower.endsWith('.oga')
+      ? 'OGG'
+      : urlPathLower.endsWith('.opus')
+      ? 'OPUS'
+      : urlPathLower.endsWith('.aac') || urlPathLower.endsWith('.aacp')
+      ? 'AAC'
+      : urlPathLower.endsWith('.m4a') || urlPathLower.endsWith('.mp4')
+      ? 'M4A'
+      : urlPathLower.endsWith('.wav')
+      ? 'WAV'
+      : urlPathLower.endsWith('.mp3')
+      ? 'MP3'
+      : 'HTTP Stream';
+    const rawTail = cleanStreamUrl.split('/').pop()?.split('?')[0] || 'Stream';
+    let fallbackName = rawTail;
+    try {
+      fallbackName = decodeURIComponent(rawTail);
+    } catch {
+      fallbackName = rawTail;
+    }
     const track: Track = {
       id: `link_${Date.now()}`,
-      title: titleOpt?.trim() || fallbackName,
+      title: titleOpt?.trim() || fallbackName || 'Stream',
       artist: artistOpt?.trim() || 'Stream',
       album: 'Stream',
-      platform: /zeno|soma|radio|stream/i.test(url) ? 'radio' : 'local',
-      src: url,
+      platform: /^https?:\/\//i.test(cleanStreamUrl) ? 'radio' : 'local',
+      src: cleanStreamUrl,
+      codec: inferredCodec,
+      mime: inferredMime,
       duration: 0,
     };
     track.cover = resolveTrackCover(track);
@@ -3362,6 +3461,15 @@ export default function App() {
   const handleOpenRemoteCollection = useCallback(
     async (item: RemoteCollection) => {
       const es = resolveLanguage(lang) === 'es';
+      if (item.kind === 'channel' || (item.kind === 'artist' && isYouTubeChannelId(item.id) && !item.id.startsWith('local_'))) {
+        setOpenYtChannel({
+          id: item.id,
+          title: item.title || 'YouTube',
+          subtitle: item.subtitle,
+          cover: item.cover || '',
+        });
+        return;
+      }
       if (item.id.startsWith('local_playlist:')) {
         const plId = item.id.slice('local_playlist:'.length);
         openCollectionDetail({ kind: 'playlist', playlistId: plId });
@@ -5643,7 +5751,10 @@ export default function App() {
       });
 
       let enrichedMeta = 0;
+      let extractedCodecs = 0;
+      let recoveredCovers = 0;
       let recoveredLyrics = 0;
+      const needsArtworkLookup: Array<{ id: string; artist: string; title: string; album?: string }> = [];
       const CHUNK = 4;
 
       try {
@@ -5672,6 +5783,20 @@ export default function App() {
                 ]);
               }
 
+              const hasLocalCover = Boolean(
+                tr.hasSidecarCover || meta?.hasEmbeddedCover || meta?.sidecarCoverFile
+              );
+              if (hasLocalCover) {
+                recoveredCovers++;
+              } else if (needsArtworkLookup.length < 30) {
+                needsArtworkLookup.push({
+                  id: tr.id,
+                  artist: meta?.artist || tr.artist || '',
+                  title: meta?.title || tr.title || '',
+                  album: meta?.album || tr.album,
+                });
+              }
+
               if (meta) {
                 const patch: Partial<Track> = {};
                 if (meta.title) patch.title = meta.title;
@@ -5683,6 +5808,11 @@ export default function App() {
                 if (meta.composer) patch.composer = meta.composer;
                 if (meta.trackNumber) patch.trackNumber = meta.trackNumber;
                 if (meta.discNumber) patch.discNumber = meta.discNumber;
+                if (meta.mimeType) patch.mime = meta.mimeType;
+                if (meta.codec) {
+                  patch.codec = meta.codec;
+                  extractedCodecs++;
+                }
                 if (meta.duration && meta.duration > 0 && !tr.duration) patch.duration = meta.duration;
                 if (Object.keys(patch).length > 0) {
                   patchTrackEverywhere(tr.id, patch);
@@ -5708,10 +5838,42 @@ export default function App() {
         setLocalScanState((prev) => ({ ...prev, active: false }));
       }
 
+      // Fetch crisp official album art in background for external tracks lacking embedded/sidecar covers
+      if (needsArtworkLookup.length) {
+        (async () => {
+          const BATCH = 3;
+          for (let i = 0; i < needsArtworkLookup.length; i += BATCH) {
+            const group = needsArtworkLookup.slice(i, i + BATCH);
+            await Promise.allSettled(
+              group.map(async (item) => {
+                try {
+                  const params = new URLSearchParams();
+                  if (item.artist) params.set('artist', item.artist);
+                  if (item.title) params.set('title', item.title);
+                  if (item.album) params.set('album', item.album);
+                  let data = await safeApiFetchJson<{ cover?: string | null }>(
+                    `/api/artwork?${params.toString()}`,
+                    { timeoutMs: 2400 }
+                  );
+                  if (!data?.cover) {
+                    data = await fetchArtworkClient(item.artist, item.title, item.album);
+                  }
+                  if (data?.cover) {
+                    patchTrackEverywhere(item.id, { cover: data.cover });
+                  }
+                } catch {
+                  // Keep fallback cover if lookup fails
+                }
+              })
+            );
+          }
+        })();
+      }
+
       showToast(
         es
-          ? `Importados: ${selectedTracks.length}${enrichedMeta ? ` · ${enrichedMeta} ID3` : ''}${recoveredLyrics ? ` · ${recoveredLyrics} letras` : ''}`
-          : `Imported: ${selectedTracks.length}${enrichedMeta ? ` · ${enrichedMeta} tags` : ''}${recoveredLyrics ? ` · ${recoveredLyrics} lyrics` : ''}`
+          ? `Importados: ${selectedTracks.length}${extractedCodecs ? ` · ${extractedCodecs} códecs` : enrichedMeta ? ` · ${enrichedMeta} ID3` : ''}${recoveredCovers ? ` · ${recoveredCovers} portadas` : ''}${recoveredLyrics ? ` · ${recoveredLyrics} letras` : ''}`
+          : `Imported: ${selectedTracks.length}${extractedCodecs ? ` · ${extractedCodecs} codecs` : enrichedMeta ? ` · ${enrichedMeta} tags` : ''}${recoveredCovers ? ` · ${recoveredCovers} covers` : ''}${recoveredLyrics ? ` · ${recoveredLyrics} lyrics` : ''}`
       );
     },
     [lang, persistImportedCatalog, showToast]
@@ -6002,7 +6164,7 @@ export default function App() {
 
   const buildBackupData = () => ({
     app: 'Melodic',
-    version: '2.0.5',
+    version: '2.0.8',
     exportedAt: Date.now(),
     likedTrackIds: [...likedTrackIds],
     playlists,
@@ -7199,6 +7361,7 @@ export default function App() {
               onOpenArtist={(artistName, tracks) =>
                 openCollectionDetail({ kind: 'artist', title: artistName, tracks })
               }
+              onRenamePlaylist={renamePlaylist}
               onToggleSubscribe={(item) => {
                 const titleKey = String(item.title || '').trim().toLowerCase();
                 const wasSub =
@@ -7339,6 +7502,11 @@ export default function App() {
                 setActiveSheet('trackContext');
               }}
               allTracks={allTracks}
+              youtubeChannels={ytChannelResults}
+              youtubeChannelsLoading={ytChannelLoading}
+              youtubeChannelsHasMore={ytChannelHasMore}
+              onLoadMoreYouTubeChannels={() => void handleLoadMoreYtChannels()}
+              onOpenYouTubeChannel={handleOpenYouTubeChannel}
               onAddTrackToPlaylist={(plId, tr) => {
                 setPlaylists((prev) => {
                   const next = prev.map((p) => {
@@ -7410,6 +7578,7 @@ export default function App() {
               onRestoreAllHiddenAlbums={restoreAllHiddenAlbums}
               onDeleteAlbums={deleteLibraryAlbums}
               onDeletePlaylists={deletePlaylists}
+              onRenamePlaylist={renamePlaylist}
               duplicateSummary={duplicateSummary}
               onCleanDuplicates={handleCleanDuplicates}
               onRemoveRegisteredFolder={(folderId) => {
@@ -9155,6 +9324,43 @@ export default function App() {
           );
         }}
         onClose={() => setMiniBgModalOpen(false)}
+      />
+
+      {/* Rich Social Share Modal (Cover Card + Details + Audio/Video) */}
+      <ShareTrackModal
+        track={shareModalTrack}
+        lang={lang}
+        accentColor={accentColor}
+        onClose={() => setShareModalTrack(null)}
+        onToast={showToast}
+      />
+
+      {/* YouTube Channel Explorer Modal (Namida-style full channel loader) */}
+      <YouTubeChannelModal
+        channel={openYtChannel}
+        lang={lang}
+        accentColor={accentColor}
+        currentTrackId={currentTrack?.id}
+        subscribedIds={subscribedIds}
+        onToggleSubscribe={(item) => toggleSubscription(item)}
+        onPlayQueue={(tracks, index) => {
+          startPlaybackQueue(tracks, index);
+        }}
+        onOpenContext={(t) => {
+          setContextTrack(t);
+          setActiveSheet('trackContext');
+        }}
+        onStartRadio={(t) => void startTrackRadio(t)}
+        onSaveAsPlaylist={(name, desc, tracks) => {
+          createPlaylist(name, desc, tracks);
+          showToast(
+            resolveLanguage(lang) === 'es'
+              ? `Playlist guardada (${tracks.length} pistas)`
+              : `Playlist saved (${tracks.length} tracks)`
+          );
+        }}
+        onToast={showToast}
+        onClose={() => setOpenYtChannel(null)}
       />
 
       {/* Toast Notification */}

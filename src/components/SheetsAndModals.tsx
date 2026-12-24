@@ -70,6 +70,9 @@ import type { MiniPlayerBgStyle, PlayerSliderStyle, RemoteCollection } from '../
 import { audioEngine, EQ_FREQUENCIES, EQ_PRESETS, formatEqFreqLabel } from '../lib/audioEngine';
 import { fileToCoverDataUrl } from '../lib/audioMetadata';
 import { extractYouTubeId, formatTime } from '../lib/importers';
+import { formatByteSize, getShortTrackCodec } from '../lib/libraryLabels';
+import { createTapAndLongPressHandlers } from '../lib/touchGuard';
+import { RenameItemModal } from './RenameItemModal';
 import { fetchGmailSyncSummary, type GmailSyncSummary } from '../lib/gmailSync';
 import {
   authorizeGoogleGmail,
@@ -895,6 +898,8 @@ export const SheetsAndModals: React.FC<SheetsAndModalsProps> = ({
   const [editCover, setEditCover] = useState('');
   const [visiblePlaylistCount, setVisiblePlaylistCount] = useState(120);
   const [visibleQueueCount, setVisibleQueueCount] = useState(120);
+  const queueAutoExtendAtRef = useRef(0);
+  const queueSwipeStartRef = useRef<{ x: number; y: number; time: number } | null>(null);
   const [queueMenu, setQueueMenu] = useState<{ track: Track; index: number } | null>(null);
   const [popupSection, setPopupSection] = useState<
     null | 'audioSource' | 'lyricsOffset' | 'songInfo' | 'automix' | 'speedMode' | 'rating' | 'moreAudio'
@@ -953,6 +958,8 @@ export const SheetsAndModals: React.FC<SheetsAndModalsProps> = ({
 
   const [queuePlaylistOpen, setQueuePlaylistOpen] = useState(false);
   const [queuePlaylistName, setQueuePlaylistName] = useState('');
+  const [playlistMenuOpen, setPlaylistMenuOpen] = useState(false);
+  const [renamePlaylistOpen, setRenamePlaylistOpen] = useState(false);
 
   useEffect(() => {
     if (activeSheet !== 'queue' || (queueMenu && queue[queueMenu.index] !== queueMenu.track)) {
@@ -2178,20 +2185,11 @@ export const SheetsAndModals: React.FC<SheetsAndModalsProps> = ({
             <button
               type="button"
               onClick={onToggleInfinityQueue}
-              className="h-9 px-3 rounded-lg border text-[13px] font-medium inline-flex items-center gap-2 transition-colors max-w-[65%] truncate"
-              style={
+              className={`h-9 px-3.5 rounded-full border text-[13px] font-medium inline-flex items-center gap-2 transition-colors max-w-[65%] truncate ${
                 infinityQueue
-                  ? {
-                      borderColor: `${accentColor}66`,
-                      backgroundColor: `${accentColor}16`,
-                      color: '#f4f4f5',
-                    }
-                  : {
-                      borderColor: 'rgba(255,255,255,0.2)',
-                      backgroundColor: 'rgba(255,255,255,0.03)',
-                      color: '#e4e4e7',
-                    }
-              }
+                  ? 'bg-white/15 border-white/25 text-white'
+                  : 'bg-white/[0.06] border-white/10 text-zinc-200 hover:bg-white/[0.12]'
+              }`}
               title={
                 infinityQueue
                   ? es
@@ -2202,10 +2200,7 @@ export const SheetsAndModals: React.FC<SheetsAndModalsProps> = ({
                   : 'Enable infinity queue'
               }
             >
-              <ListMusic
-                className="w-4 h-4 shrink-0"
-                style={{ color: infinityQueue ? accentColor : '#d4d4d8' }}
-              />
+              <ListMusic className="w-4 h-4 shrink-0 text-zinc-200" />
               <span className="truncate">{activeStationLabel || 'Track list'}</span>
             </button>
           )}
@@ -2322,9 +2317,9 @@ export const SheetsAndModals: React.FC<SheetsAndModalsProps> = ({
           </div>
         </div>
 
-        {/* Queue Filter Chips: Todo, Música conocida, Descubrir música, Más escuchada + manual Añadir */}
+        {/* Queue Filter Capsules: Todo, Música conocida, Descubrir música, Más escuchada + manual Añadir */}
         {queue.length > 0 && (
-          <div className="shrink-0 flex items-center gap-2 overflow-x-auto no-scrollbar px-3 sm:px-4 py-2 bg-[#111216]/80 border-b border-white/[0.06]">
+          <div className="shrink-0 flex items-center gap-2 overflow-x-auto no-scrollbar px-3 sm:px-4 py-2 bg-[#111216]/70">
             {(
               [
                 { id: 'all', label: es ? 'Todo' : 'All' },
@@ -2339,12 +2334,11 @@ export const SheetsAndModals: React.FC<SheetsAndModalsProps> = ({
                   key={chip.id}
                   type="button"
                   onClick={() => setQueueMoodFilter(chip.id)}
-                  className={`shrink-0 h-8 px-3.5 rounded-lg text-xs font-medium border transition-colors whitespace-nowrap ${
+                  className={`shrink-0 h-8 px-3.5 rounded-full text-xs font-medium border transition-colors whitespace-nowrap ${
                     active
-                      ? 'text-zinc-950 border-transparent font-semibold'
-                      : 'bg-white/[0.06] text-zinc-200 border-white/[0.08] hover:bg-white/[0.12]'
+                      ? 'bg-white text-black border-white font-semibold'
+                      : 'bg-white/[0.06] text-zinc-200 border-white/[0.10] hover:bg-white/[0.12]'
                   }`}
-                  style={active ? { backgroundColor: accentColor } : undefined}
                 >
                   {chip.label}
                 </button>
@@ -2353,16 +2347,64 @@ export const SheetsAndModals: React.FC<SheetsAndModalsProps> = ({
             <button
               type="button"
               onClick={() => setQueueSmartMixOpen(true)}
-              className="shrink-0 h-8 px-3 rounded-lg text-xs font-semibold border border-white/15 bg-white/[0.08] hover:bg-white/[0.14] text-white inline-flex items-center gap-1 transition-colors whitespace-nowrap"
+              className="shrink-0 h-8 px-3.5 rounded-full text-xs font-semibold border border-white/15 bg-white/[0.08] hover:bg-white/[0.14] text-white inline-flex items-center gap-1 transition-colors whitespace-nowrap"
             >
-              <Plus className="w-3.5 h-3.5" style={{ color: accentColor }} />
+              <Plus className="w-3.5 h-3.5 text-zinc-200" />
               <span>{es ? 'Añadir' : 'Add'}</span>
             </button>
           </div>
         )}
 
-        {/* Queue Rows List */}
-        <div className="flex-1 overflow-y-auto no-scrollbar pb-[max(5.5rem,var(--safe-bottom))]">
+        {/* Queue Rows List — pure touch swipe & scroll infinite loading */}
+        <div
+          className="flex-1 overflow-y-auto no-scrollbar pb-[max(5.5rem,var(--safe-bottom))] touch-pan-y"
+          onScroll={(e) => {
+            const el = e.currentTarget;
+            if (el.scrollHeight - el.scrollTop - el.clientHeight < 220) {
+              if (indexedQueue.length > visibleQueueCount) {
+                setVisibleQueueCount((c) => c + 150);
+              } else if (
+                infinityQueue &&
+                !infinityLoading &&
+                currentTrack &&
+                Date.now() - queueAutoExtendAtRef.current > 3500
+              ) {
+                queueAutoExtendAtRef.current = Date.now();
+                onLoadMoreSimilar();
+              }
+            }
+          }}
+          onTouchStart={(e) => {
+            if (e.touches.length !== 1) return;
+            queueSwipeStartRef.current = {
+              x: e.touches[0].clientX,
+              y: e.touches[0].clientY,
+              time: Date.now(),
+            };
+          }}
+          onTouchEnd={(e) => {
+            const st = queueSwipeStartRef.current;
+            queueSwipeStartRef.current = null;
+            if (!st || e.changedTouches.length !== 1) return;
+            const t = e.changedTouches[0];
+            const dy = t.clientY - st.y;
+            const dx = t.clientX - st.x;
+            const el = e.currentTarget;
+            const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 260;
+            if (nearBottom && dy < -40 && Math.abs(dy) > Math.abs(dx) && Date.now() - st.time < 900) {
+              if (indexedQueue.length > visibleQueueCount) {
+                setVisibleQueueCount((c) => c + 150);
+              } else if (
+                !infinityLoading &&
+                currentTrack &&
+                Date.now() - queueAutoExtendAtRef.current > 3000
+              ) {
+                queueAutoExtendAtRef.current = Date.now();
+                onLoadMoreSimilar();
+              }
+            }
+          }}
+        >
           {indexedQueue.length === 0 ? (
             <div className="py-16 text-center space-y-3 px-4">
               <p className="text-sm text-zinc-400">
@@ -2505,17 +2547,9 @@ export const SheetsAndModals: React.FC<SheetsAndModalsProps> = ({
                 );
               })}
 
-              {indexedQueue.length > visibleQueueCount && (
-                <div className="p-3">
-                  <button
-                    type="button"
-                    onClick={() => setVisibleQueueCount((c) => c + 150)}
-                    className="w-full h-11 rounded-2xl bg-[#181a1f] hover:bg-[#22252b] border border-white/10 text-xs font-semibold text-zinc-200"
-                  >
-                    {es
-                      ? `Mostrar más (${indexedQueue.length - visibleQueueCount} restantes)`
-                      : `Show more (${indexedQueue.length - visibleQueueCount} remaining)`}
-                  </button>
+              {(indexedQueue.length > visibleQueueCount || infinityLoading) && (
+                <div className="py-4 flex items-center justify-center" aria-hidden="true">
+                  <span className={`w-1.5 h-1.5 rounded-full bg-white/35 ${infinityLoading ? 'animate-ping' : 'animate-pulse'}`} />
                 </div>
               )}
             </div>
@@ -2764,33 +2798,68 @@ export const SheetsAndModals: React.FC<SheetsAndModalsProps> = ({
                   <span>{translate(lang, 'playAll')}</span>
                 </button>
               )}
-              <button
-                type="button"
-                onClick={() => {
-                  const next = window.prompt(
-                    lang === 'es' ? 'Nuevo nombre de la playlist' : 'New playlist name',
-                    selectedPlaylist.name
-                  );
-                  if (next && next.trim()) onRenamePlaylist(selectedPlaylist.id, next);
-                }}
-                className="min-w-[40px] min-h-[40px] rounded-xl bg-white/10 text-zinc-100 flex items-center justify-center"
-                aria-label="Rename playlist"
-              >
-                <Pencil className="w-4 h-4" />
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  onDeletePlaylist(selectedPlaylist.id);
-                  onClose();
-                }}
-                className="min-w-[40px] min-h-[40px] rounded-xl bg-rose-500/15 text-rose-400 flex items-center justify-center"
-                aria-label="Delete playlist"
-              >
-                <Trash2 className="w-4 h-4" />
-              </button>
+              <div className="relative">
+                <button
+                  type="button"
+                  onClick={() => setPlaylistMenuOpen((v) => !v)}
+                  className="min-w-[40px] min-h-[40px] rounded-xl bg-white/10 hover:bg-white/15 text-zinc-100 flex items-center justify-center"
+                  aria-label={es ? 'Más opciones de playlist' : 'More playlist options'}
+                  title={es ? 'Más opciones' : 'More options'}
+                >
+                  <MoreVertical className="w-4 h-4" />
+                </button>
+                {playlistMenuOpen && (
+                  <div className="absolute right-0 mt-1.5 w-52 rounded-2xl bg-[#141715]/95 backdrop-blur-2xl border border-white/15 shadow-2xl p-1.5 z-40">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setPlaylistMenuOpen(false);
+                        setRenamePlaylistOpen(true);
+                      }}
+                      className="w-full px-3 py-2.5 rounded-xl hover:bg-white/10 text-xs font-medium text-white flex items-center gap-2.5 text-left"
+                    >
+                      <Pencil className="w-4 h-4 shrink-0 text-zinc-300" />
+                      <span>{es ? 'Cambiar nombre de playlist' : 'Rename playlist'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setPlaylistMenuOpen(false);
+                        onDeletePlaylist(selectedPlaylist.id);
+                        onClose();
+                      }}
+                      className="w-full px-3 py-2.5 rounded-xl hover:bg-rose-500/15 text-xs font-medium text-rose-300 flex items-center gap-2.5 text-left"
+                    >
+                      <Trash2 className="w-4 h-4 shrink-0" />
+                      <span>{es ? 'Eliminar playlist' : 'Delete playlist'}</span>
+                    </button>
+                  </div>
+                )}
+              </div>
             </div>
           </div>
+
+          <RenameItemModal
+            isOpen={renamePlaylistOpen}
+            es={es}
+            title={es ? 'Cambiar nombre de playlist' : 'Rename playlist'}
+            description={
+              es
+                ? 'Actualiza el nombre conservando todas sus canciones.'
+                : 'Updates the name while keeping all its songs.'
+            }
+            initialValue={selectedPlaylist.name}
+            placeholder={selectedPlaylist.name}
+            accentColor={accentColor}
+            onSave={(next) => {
+              const trimmed = next.trim();
+              if (trimmed && trimmed !== selectedPlaylist.name) {
+                onRenamePlaylist(selectedPlaylist.id, trimmed);
+              }
+              setRenamePlaylistOpen(false);
+            }}
+            onClose={() => setRenamePlaylistOpen(false)}
+          />
 
           {selectedPlaylist.tracks.length === 0 ? (
             <p className="py-10 text-center text-sm text-zinc-500">{translate(lang, 'emptyPlaylist')}</p>
@@ -2800,11 +2869,17 @@ export const SheetsAndModals: React.FC<SheetsAndModalsProps> = ({
                 {selectedPlaylist.tracks.slice(0, visiblePlaylistCount).map((tr, idx) => (
                   <div
                     key={`${tr.id}_${idx}`}
-                    onClick={() => {
-                      onPlayQueue(selectedPlaylist.tracks, idx);
-                      onClose();
-                    }}
-                    className="flex items-center gap-3 px-3 py-2.5 cursor-pointer hover:bg-white/[0.04]"
+                    {...createTapAndLongPressHandlers(
+                      () => {
+                        onPlayQueue(selectedPlaylist.tracks, idx);
+                        onClose();
+                      },
+                      () => {
+                        onContextTaste(tr);
+                        onClose();
+                      }
+                    )}
+                    className="flex items-center gap-3 px-3 py-2.5 cursor-pointer hover:bg-white/[0.04] select-none"
                   >
                     <CoverArt track={tr} alt={tr.title} className="w-10 h-10" rounded="rounded-lg" />
                     <div className="min-w-0 flex-1">
@@ -2909,12 +2984,11 @@ export const SheetsAndModals: React.FC<SheetsAndModalsProps> = ({
               <button
                 type="button"
                 onClick={onToggleInfinityQueue}
-                className={`h-9 px-3 rounded-xl border text-xs font-semibold inline-flex items-center gap-2 transition-colors ${
+                className={`h-9 px-3.5 rounded-full text-xs font-semibold inline-flex items-center gap-2 transition-colors ${
                   infinityQueue
-                    ? 'bg-white/15 border-white/25 text-white'
-                    : 'bg-zinc-900 border-white/10 text-zinc-400 hover:text-white'
+                    ? 'bg-white text-black'
+                    : 'bg-white/[0.08] text-zinc-300 hover:text-white'
                 }`}
-                style={infinityQueue ? { borderColor: `${accentColor}88`, color: accentColor } : undefined}
               >
                 <InfinityIcon className="w-4 h-4" />
                 <span>
@@ -2941,8 +3015,11 @@ export const SheetsAndModals: React.FC<SheetsAndModalsProps> = ({
                       setQueuePlaylistName(fallbackName);
                       setQueuePlaylistOpen((v) => !v);
                     }}
-                    className="h-9 px-3 rounded-xl bg-zinc-900 hover:bg-zinc-800 border border-white/10 text-xs font-semibold text-zinc-100 inline-flex items-center gap-1.5"
-                    style={queuePlaylistOpen ? { borderColor: `${accentColor}88`, color: accentColor } : undefined}
+                    className={`h-9 px-3.5 rounded-full text-xs font-semibold inline-flex items-center gap-1.5 transition-colors ${
+                      queuePlaylistOpen
+                        ? 'bg-white text-black'
+                        : 'bg-white/[0.08] hover:bg-white/[0.14] text-zinc-100'
+                    }`}
                   >
                     <ListPlus className="w-3.5 h-3.5" />
                     <span>{es ? 'Crear lista' : 'Save list'}</span>
@@ -2953,7 +3030,7 @@ export const SheetsAndModals: React.FC<SheetsAndModalsProps> = ({
                   type="button"
                   disabled={infinityLoading || !currentTrack}
                   onClick={onLoadMoreSimilar}
-                  className="h-9 px-2.5 rounded-xl bg-zinc-900 hover:bg-zinc-800 border border-white/10 text-xs font-semibold text-zinc-100 inline-flex items-center gap-1 disabled:opacity-45"
+                  className="h-9 w-9 rounded-full bg-white/[0.08] hover:bg-white/[0.14] text-xs font-semibold text-zinc-100 inline-flex items-center justify-center disabled:opacity-45"
                   title={es ? 'Cargar más similares ahora' : 'Load more similar now'}
                 >
                   <Plus className={`w-3.5 h-3.5 ${infinityLoading ? 'animate-spin' : ''}`} />
@@ -3040,16 +3117,39 @@ export const SheetsAndModals: React.FC<SheetsAndModalsProps> = ({
                   </div>
                 );
               })}
-              {queue.length > visibleQueueCount && (
-                <button
-                  type="button"
-                  onClick={() => setVisibleQueueCount((c) => c + 150)}
-                  className="w-full h-10 rounded-xl bg-zinc-900 hover:bg-zinc-800 border border-white/10 text-xs font-semibold text-zinc-200"
+              {(queue.length > visibleQueueCount || infinityLoading) && (
+                <div
+                  className="py-3 flex items-center justify-center touch-pan-y"
+                  onTouchStart={(e) => {
+                    if (e.touches.length !== 1) return;
+                    queueSwipeStartRef.current = {
+                      x: e.touches[0].clientX,
+                      y: e.touches[0].clientY,
+                      time: Date.now(),
+                    };
+                  }}
+                  onTouchEnd={(e) => {
+                    const st = queueSwipeStartRef.current;
+                    queueSwipeStartRef.current = null;
+                    if (!st || e.changedTouches.length !== 1) return;
+                    const dy = e.changedTouches[0].clientY - st.y;
+                    if (dy < -36 && Date.now() - st.time < 900) {
+                      if (queue.length > visibleQueueCount) {
+                        setVisibleQueueCount((c) => c + 150);
+                      } else if (
+                        !infinityLoading &&
+                        currentTrack &&
+                        Date.now() - queueAutoExtendAtRef.current > 3000
+                      ) {
+                        queueAutoExtendAtRef.current = Date.now();
+                        onLoadMoreSimilar();
+                      }
+                    }
+                  }}
+                  aria-hidden="true"
                 >
-                  {es
-                    ? `Mostrar más (${queue.length - visibleQueueCount} restantes)`
-                    : `Show more (${queue.length - visibleQueueCount} remaining)`}
-                </button>
+                  <span className={`w-1.5 h-1.5 rounded-full bg-white/35 ${infinityLoading ? 'animate-ping' : 'animate-pulse'}`} />
+                </div>
               )}
             </div>
           )}
@@ -3719,11 +3819,44 @@ export const SheetsAndModals: React.FC<SheetsAndModalsProps> = ({
 
       {(activeSheet === 'trackContext' || (activeSheet === 'queue' && queueMenu)) && menuTrack && (
         <div className="space-y-2">
-          <div className="flex items-center gap-3 pb-3 mb-2 border-b border-white/10">
-            <CoverArt track={menuTrack} alt={menuTrack.title} className="w-12 h-12" rounded="rounded-lg" zoom />
-            <div className="min-w-0">
-              <p className="text-sm font-semibold text-white truncate">{menuTrack.title}</p>
-              <p className="text-xs text-zinc-400 truncate">{menuTrack.artist}</p>
+          <div className="flex items-start gap-3 pb-3 mb-2 border-b border-white/10">
+            <CoverArt track={menuTrack} alt={menuTrack.title} className="w-14 h-14 shrink-0" rounded="rounded-xl" zoom />
+            <div className="min-w-0 flex-1">
+              <p className="text-sm font-bold text-white truncate">{menuTrack.title}</p>
+              <p className="text-xs text-zinc-400 truncate mt-0.5">
+                {menuTrack.artist}
+                {menuTrack.album ? ` · ${menuTrack.album}` : ''}
+              </p>
+              <div className="flex flex-wrap items-center gap-1 mt-2">
+                <span className="px-2 py-0.5 rounded-md bg-sky-500/15 text-[10px] font-bold text-sky-300 font-mono-tabular">
+                  {menuTrack.codec || getShortTrackCodec(menuTrack)}
+                </span>
+                {menuTrack.duration > 0 && (
+                  <span className="px-2 py-0.5 rounded-md bg-white/[0.07] text-[10px] font-semibold text-zinc-200 font-mono-tabular">
+                    {formatTime(menuTrack.duration)}
+                  </span>
+                )}
+                {formatByteSize(menuTrack.fileSize) && (
+                  <span className="px-2 py-0.5 rounded-md bg-white/[0.07] text-[10px] font-semibold text-zinc-200 font-mono-tabular">
+                    {formatByteSize(menuTrack.fileSize)}
+                  </span>
+                )}
+                {menuTrack.year && (
+                  <span className="px-2 py-0.5 rounded-md bg-white/[0.07] text-[10px] font-semibold text-zinc-200 font-mono-tabular">
+                    {menuTrack.year}
+                  </span>
+                )}
+                {menuTrack.genre && (
+                  <span className="px-2 py-0.5 rounded-md bg-white/[0.07] text-[10px] font-semibold text-zinc-200">
+                    {menuTrack.genre}
+                  </span>
+                )}
+                {menuTrack.folder && (
+                  <span className="px-2 py-0.5 rounded-md bg-white/[0.07] text-[10px] font-medium text-zinc-300 max-w-full truncate">
+                    {menuTrack.folder}
+                  </span>
+                )}
+              </div>
             </div>
           </div>
           {queueMenu && activeSheet === 'queue' && (

@@ -1,12 +1,14 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { ArrowUp, Bell, BellRing, BoxSelect, Check, Disc3, Filter, Heart, MoreVertical, Plus, Radio, Search, SearchX, User, X } from 'lucide-react';
+import { BadgeCheck, Bell, BellRing, BoxSelect, Check, Disc3, ExternalLink, Filter, Heart, Loader2, MoreVertical, Play, Plus, Radio, Search, SearchX, Shuffle, Tv, User, X } from 'lucide-react';
 import { CoverArt } from './CoverArt';
 import type { CollectionDetailTarget } from './CollectionDetailView';
 import { PlaylistSongAdderModal } from './PlaylistSongAdderModal';
 import { formatTime } from '../lib/importers';
-import { createCalmTapHandler } from '../lib/touchGuard';
+import { summarizeCollectionCharacteristics } from '../lib/libraryLabels';
+import { parseYouTubeChannelQuery } from '../lib/youtubeChannels';
+import { createCalmTapHandler, createTapAndLongPressHandlers } from '../lib/touchGuard';
 import { resolveLanguage, translate } from '../i18n';
-import type { Language, PlatformId, Playlist, RemoteCollection, SearchChip, Track } from '../types';
+import type { Language, PlatformId, Playlist, RemoteCollection, SearchChip, Track, YouTubeChannelSummary } from '../types';
 
 interface SearchViewProps {
   lang: Language;
@@ -34,6 +36,11 @@ interface SearchViewProps {
   onAddTrackToPlaylist?: (playlistId: string, track: Track) => void;
   onRemoveTrackFromPlaylist?: (playlistId: string, trackId: string) => void;
   onCreatePlaylist?: (name: string) => Playlist | void;
+  youtubeChannels?: YouTubeChannelSummary[];
+  youtubeChannelsLoading?: boolean;
+  youtubeChannelsHasMore?: boolean;
+  onLoadMoreYouTubeChannels?: () => void;
+  onOpenYouTubeChannel?: (channel: YouTubeChannelSummary | string) => void;
 }
 
 export const SearchView: React.FC<SearchViewProps> = ({
@@ -62,6 +69,11 @@ export const SearchView: React.FC<SearchViewProps> = ({
   onAddTrackToPlaylist,
   onRemoveTrackFromPlaylist,
   onCreatePlaylist,
+  youtubeChannels = [],
+  youtubeChannelsLoading = false,
+  youtubeChannelsHasMore = false,
+  onLoadMoreYouTubeChannels,
+  onOpenYouTubeChannel,
 }) => {
   const es = resolveLanguage(lang) === 'es';
   const [inputQuery, setInputQuery] = useState(query);
@@ -69,6 +81,13 @@ export const SearchView: React.FC<SearchViewProps> = ({
   const [visibleLimit, setVisibleLimit] = useState(60);
   const [adderModalOpen, setAdderModalOpen] = useState(false);
   const [adderPlaylistId, setAdderPlaylistId] = useState<string | null>(null);
+  const [itemMenu, setItemMenu] = useState<{
+    title: string;
+    subtitle?: string;
+    cover?: string;
+    tracks: Track[];
+    target: CollectionDetailTarget;
+  } | null>(null);
   const loadSentinelRef = useRef<HTMLDivElement | null>(null);
   const swipeUpStartRef = useRef<{ x: number; y: number; time: number } | null>(null);
 
@@ -95,11 +114,11 @@ export const SearchView: React.FC<SearchViewProps> = ({
           setVisibleLimit((c) => c + 60);
         }
       },
-      { rootMargin: '200px' }
+      { rootMargin: '320px' }
     );
     observer.observe(el);
     return () => observer.disconnect();
-  }, [activeChip]);
+  }, [activeChip, tracks.length]);
 
 
   const remoteSection = (kind: 'playlist' | 'artist') => {
@@ -148,11 +167,96 @@ export const SearchView: React.FC<SearchViewProps> = ({
     );
   };
 
+  const directChannelRef = useMemo(() => parseYouTubeChannelQuery(inputQuery), [inputQuery]);
+
+  const renderChannelList = (items: YouTubeChannelSummary[], compact = false) => {
+    if (!items.length) return null;
+    const shown = compact ? items.slice(0, 3) : items;
+    return (
+      <div className="divide-y divide-white/[0.05] rounded-2xl bg-[#0e0e10] border border-white/[0.06] overflow-hidden">
+        <div className="flex items-center justify-between px-4 py-2">
+          <p className="text-[11px] uppercase tracking-wider text-zinc-500 inline-flex items-center gap-1.5">
+            <Tv className="w-3.5 h-3.5" />
+            <span>{es ? 'Canales de YouTube' : 'YouTube Channels'}</span>
+          </p>
+          {compact && items.length > 3 && (
+            <button
+              type="button"
+              onClick={() => onChipChange('channels')}
+              className="text-[11px] font-semibold text-zinc-200 hover:text-white px-2.5 py-0.5 rounded-full bg-white/[0.07] hover:bg-white/[0.14] transition-colors"
+            >
+              {es ? `Ver todos (${items.length})` : `See all (${items.length})`}
+            </button>
+          )}
+        </div>
+        {shown.map((ch) => {
+          const isSub = subscribedIds.has(ch.id);
+          return (
+            <div
+              key={`ytch_${ch.id}`}
+              {...createCalmTapHandler(() => onOpenYouTubeChannel?.(ch))}
+              role="button"
+              tabIndex={0}
+              className="flex items-center gap-3.5 px-4 py-3 cursor-pointer hover:bg-white/[0.04] transition-colors select-none touch-pan-y"
+            >
+              <CoverArt
+                src={ch.cover}
+                alt={ch.title}
+                className="w-12 h-12 shrink-0"
+                rounded="rounded-full"
+              />
+              <div className="min-w-0 flex-1">
+                <div className="flex items-center gap-1">
+                  <p className="text-sm font-semibold text-white truncate">{ch.title}</p>
+                  {ch.verified && <BadgeCheck className="w-3.5 h-3.5 text-sky-400 shrink-0" />}
+                </div>
+                <p className="text-xs text-zinc-400 mt-0.5 truncate">
+                  {ch.subtitle || [ch.handle, ch.subscribers, ch.videoCount].filter(Boolean).join(' · ') || 'Canal de YouTube'}
+                </p>
+                {ch.description && !compact && (
+                  <p className="text-[11px] text-zinc-500 mt-0.5 truncate">{ch.description}</p>
+                )}
+              </div>
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onToggleSubscribe({
+                    kind: 'channel',
+                    id: ch.id,
+                    title: ch.title,
+                    subtitle: [ch.handle, ch.subscribers].filter(Boolean).join(' · ') || 'Canal de YouTube',
+                    cover: ch.cover,
+                  });
+                }}
+                onTouchEnd={(e) => e.stopPropagation()}
+                aria-label={isSub ? 'Unsubscribe' : 'Subscribe'}
+                className={`shrink-0 h-9 px-3 rounded-full text-xs font-semibold flex items-center gap-1.5 border ${
+                  isSub
+                    ? 'bg-white/10 border-white/20 text-white'
+                    : 'bg-white text-black border-white'
+                }`}
+              >
+                {isSub ? <BellRing className="w-3.5 h-3.5" /> : <Bell className="w-3.5 h-3.5" />}
+                <span className="hidden sm:inline">
+                  {isSub
+                    ? (es ? 'Suscrito' : 'Subscribed')
+                    : (es ? 'Suscribirse' : 'Subscribe')}
+                </span>
+              </button>
+            </div>
+          );
+        })}
+      </div>
+    );
+  };
+
   const chips: Array<{ id: SearchChip; label: string }> = [
     { id: 'artists', label: translate(lang, 'artists') },
     { id: 'tracks', label: translate(lang, 'tracks') },
     { id: 'albums', label: translate(lang, 'albums') },
     { id: 'playlists', label: translate(lang, 'playlists') },
+    { id: 'channels', label: es ? 'Canales' : 'Channels' },
     { id: 'all', label: translate(lang, 'all') },
   ];
 
@@ -188,18 +292,34 @@ export const SearchView: React.FC<SearchViewProps> = ({
   }, [safeTracks]);
 
   return (
-    <div className="space-y-4 pb-8 min-h-[75vh] flex flex-col">
-      {/* Semi-transparent glass Top Search Band matching theme neon aesthetic */}
-      <div className="-mx-4 px-4 sm:mx-0 sm:px-0 pt-1 pb-3 bg-[#0c0d0e]/55 backdrop-blur-xl border-b border-white/[0.06] space-y-3 sm:rounded-2xl sm:p-3">
-        {/* Search Input Pill + Heart & Filter */}
+    <div
+      className="space-y-4 pb-8 min-h-[75vh] flex flex-col"
+      onTouchStart={(e) => {
+        if (e.touches.length !== 1) return;
+        swipeUpStartRef.current = {
+          x: e.touches[0].clientX,
+          y: e.touches[0].clientY,
+          time: Date.now(),
+        };
+      }}
+      onTouchEnd={(e) => {
+        const st = swipeUpStartRef.current;
+        swipeUpStartRef.current = null;
+        if (!st || e.changedTouches.length !== 1) return;
+        const t = e.changedTouches[0];
+        const dy = t.clientY - st.y;
+        const dx = t.clientX - st.x;
+        if (dy < -48 && Math.abs(dy) > Math.abs(dx) && Date.now() - st.time < 900) {
+          setVisibleLimit((c) => c + 60);
+        }
+      }}
+    >
+      {/* Clean capsule-only Search Header without frame */}
+      <div className="pt-1 pb-1 space-y-2.5">
+        {/* Search Input Capsule + Heart & Filter Capsules */}
         <div className="flex items-center gap-2">
-          <div
-            className="mix-neon-card relative flex-1 min-w-0 flex items-center !rounded-full"
-            style={{ ['--mix-delay' as string]: '0s' }}
-          >
-            <span className="mix-neon-border-layer" aria-hidden="true">
-              <span className="mix-neon-ring" />
-            </span>
+          <div className="relative flex-1 min-w-0 flex items-center rounded-full bg-white/[0.08] backdrop-blur-xl border border-white/[0.10] focus-within:bg-white/[0.11] focus-within:border-white/[0.22] transition-colors">
+            <Search className="w-4 h-4 text-zinc-400 ml-4 shrink-0 pointer-events-none" />
             <input
               type="text"
               value={inputQuery}
@@ -215,7 +335,7 @@ export const SearchView: React.FC<SearchViewProps> = ({
                 setIsComposing(false);
               }}
               placeholder={es ? 'Buscar algo' : translate(lang, 'searchPlaceholder')}
-              className="relative z-[1] w-full h-11 px-5 pr-10 rounded-full bg-transparent border-0 focus:outline-none text-[15px] font-medium text-white placeholder:text-zinc-300/75"
+              className="relative z-[1] w-full h-11 pl-2.5 pr-10 rounded-full bg-transparent border-0 focus:outline-none text-[15px] font-medium text-white placeholder:text-zinc-400"
               aria-label={translate(lang, 'search')}
             />
             {inputQuery && (
@@ -225,10 +345,10 @@ export const SearchView: React.FC<SearchViewProps> = ({
                   setInputQuery('');
                   onQueryChange('');
                 }}
-                className="absolute z-[3] right-2 min-w-[34px] min-h-[34px] flex items-center justify-center rounded-full hover:bg-white/10 transition-colors"
+                className="absolute z-[3] right-1.5 min-w-[34px] min-h-[34px] flex items-center justify-center rounded-full hover:bg-white/10 transition-colors"
                 aria-label="Clear search"
               >
-                <X className="w-4 h-4 mix-neon-icon" />
+                <X className="w-4 h-4 text-zinc-300" />
               </button>
             )}
           </div>
@@ -236,25 +356,25 @@ export const SearchView: React.FC<SearchViewProps> = ({
           <button
             type="button"
             onClick={() => onOpenCollection({ kind: 'favorites' })}
-            className="w-11 h-11 rounded-full hover:bg-white/10 flex items-center justify-center shrink-0 transition-all active:scale-95"
+            className="w-11 h-11 rounded-full bg-white/[0.07] hover:bg-white/[0.14] border border-white/[0.10] flex items-center justify-center shrink-0 transition-all active:scale-95"
             aria-label={translate(lang, 'favorites')}
             title={translate(lang, 'favorites')}
           >
-            <Heart className="w-[22px] h-[22px] mix-neon-icon" strokeWidth={2} />
+            <Heart className="w-[20px] h-[20px] text-zinc-200" strokeWidth={2} />
           </button>
 
           <button
             type="button"
             onClick={onOpenPlatformPicker}
-            className="w-11 h-11 rounded-full hover:bg-white/10 flex items-center justify-center shrink-0 transition-all active:scale-95"
+            className="w-11 h-11 rounded-full bg-white/[0.07] hover:bg-white/[0.14] border border-white/[0.10] flex items-center justify-center shrink-0 transition-all active:scale-95"
             aria-label={translate(lang, 'platform')}
             title={`${translate(lang, 'platform')}: ${String(platform || 'all').toUpperCase()}`}
           >
-            <Filter className="w-[22px] h-[22px] mix-neon-icon" strokeWidth={2} />
+            <Filter className="w-[20px] h-[20px] text-zinc-200" strokeWidth={2} />
           </button>
         </div>
 
-        {/* Ninguno + Filter Chips row with semi-transparent neon borders */}
+        {/* All section headers in clean capsule form */}
         <div
           className="flex items-center gap-2 overflow-x-auto no-scrollbar pb-0.5"
           style={{ touchAction: 'pan-x pan-y', WebkitOverflowScrolling: 'touch' }}
@@ -262,31 +382,36 @@ export const SearchView: React.FC<SearchViewProps> = ({
           <button
             type="button"
             onClick={() => onChipChange('all')}
-            className="mix-neon-chip min-h-[34px] px-3 rounded-lg text-xs font-semibold whitespace-nowrap shrink-0 inline-flex items-center gap-1.5"
+            className={`min-h-[34px] px-3.5 rounded-full text-xs font-semibold whitespace-nowrap shrink-0 inline-flex items-center gap-1.5 border transition-colors ${
+              activeChip === 'all'
+                ? 'bg-white text-black border-white'
+                : 'bg-white/[0.07] text-zinc-200 border-white/[0.10] hover:bg-white/[0.13]'
+            }`}
           >
-            <BoxSelect className="w-4 h-4 shrink-0 mix-neon-icon" strokeWidth={2.1} />
-            <span>{es ? 'Ninguno' : 'None'}</span>
+            <BoxSelect className="w-3.5 h-3.5 shrink-0" strokeWidth={2.1} />
+            <span>{es ? 'Todo' : 'All'}</span>
           </button>
 
           {[
-            { id: 'artists' as SearchChip, label: es ? 'Artistas del álbum' : translate(lang, 'artists') },
+            { id: 'channels' as SearchChip, label: es ? 'Canales' : 'Channels' },
+            { id: 'artists' as SearchChip, label: es ? 'Artistas' : translate(lang, 'artists') },
             { id: 'albums' as SearchChip, label: translate(lang, 'albums') },
             { id: 'tracks' as SearchChip, label: es ? 'Pistas' : translate(lang, 'tracks') },
             { id: 'playlists' as SearchChip, label: translate(lang, 'playlists') },
           ].map((c) => {
-            const active = activeChip === 'all' || activeChip === c.id;
+            const active = activeChip === c.id;
             return (
               <button
                 key={c.id}
                 type="button"
                 onClick={() => onChipChange(activeChip === c.id ? 'all' : c.id)}
-                className={`min-h-[34px] px-3.5 rounded-lg text-xs font-semibold whitespace-nowrap shrink-0 inline-flex items-center gap-1.5 ${
+                className={`min-h-[34px] px-4 rounded-full text-xs font-semibold whitespace-nowrap shrink-0 inline-flex items-center gap-1.5 border transition-colors ${
                   active
-                    ? 'mix-neon-chip mix-neon-chip-active'
-                    : 'mix-neon-chip opacity-75'
+                    ? 'bg-white text-black border-white'
+                    : 'bg-white/[0.07] text-zinc-200 border-white/[0.10] hover:bg-white/[0.13]'
                 }`}
               >
-                {active && <Check className="w-3.5 h-3.5 shrink-0 mix-neon-icon" strokeWidth={2.6} />}
+                {active && <Check className="w-3.5 h-3.5 shrink-0" strokeWidth={2.6} />}
                 <span>{c.label}</span>
               </button>
             );
@@ -294,35 +419,88 @@ export const SearchView: React.FC<SearchViewProps> = ({
         </div>
       </div>
 
-      {/* Results Area */}
-      {isSearching && (
-        <div className="py-6 text-center text-sm text-zinc-400">{translate(lang, 'searching')}</div>
+      {/* Direct YouTube channel URL / @handle / UC... quick open capsule */}
+      {directChannelRef && onOpenYouTubeChannel && (
+        <button
+          type="button"
+          onClick={() => onOpenYouTubeChannel(directChannelRef)}
+          className="w-full flex items-center justify-between gap-3 px-4 py-3 rounded-2xl bg-white/[0.07] hover:bg-white/[0.12] border border-white/[0.10] text-left transition-colors"
+        >
+          <div className="flex items-center gap-3 min-w-0">
+            <div className="w-10 h-10 rounded-full bg-white/[0.10] flex items-center justify-center shrink-0">
+              <Tv className="w-5 h-5" style={{ color: accentColor }} />
+            </div>
+            <div className="min-w-0">
+              <p className="text-sm font-semibold text-white truncate">
+                {es ? 'Abrir canal de YouTube' : 'Open YouTube channel'}
+              </p>
+              <p className="text-xs text-zinc-400 truncate">{directChannelRef}</p>
+            </div>
+          </div>
+          <span className="h-8 px-3 rounded-full bg-white text-black text-xs font-semibold inline-flex items-center shrink-0">
+            {es ? 'Abrir' : 'Open'}
+          </span>
+        </button>
       )}
 
-      {activeChip === 'playlists' ? (
+      {/* Results Area */}
+      {(isSearching || (activeChip === 'channels' && youtubeChannelsLoading && youtubeChannels.length === 0)) && (
+        <div className="py-6 text-center text-sm text-zinc-400 inline-flex items-center justify-center gap-2 w-full">
+          <Loader2 className="w-4 h-4 animate-spin" style={{ color: accentColor }} />
+          <span>{translate(lang, 'searching')}</span>
+        </div>
+      )}
+
+      {activeChip === 'channels' ? (
+        <div className="space-y-3">
+          {youtubeChannels.length === 0 && !youtubeChannelsLoading ? (
+            <div className="flex-1 min-h-[45vh] flex flex-col items-center justify-center gap-3 text-center px-4">
+              <div
+                className="w-14 h-14 rounded-full flex items-center justify-center bg-white/[0.08] border border-white/[0.10]"
+              >
+                <Tv className="w-6 h-6 text-zinc-300" />
+              </div>
+              <p className="text-sm font-semibold text-white">
+                {query.trim()
+                  ? (es ? 'No se encontraron canales' : 'No channels found')
+                  : (es ? 'Busca un canal de YouTube' : 'Search a YouTube channel')}
+              </p>
+              <p className="text-xs text-zinc-400 max-w-xs">
+                {es
+                  ? 'Escribe un nombre, un @handle o pega el enlace de un canal para cargar todos sus vídeos, Shorts, directos y playlists.'
+                  : 'Type a channel name, @handle, or paste a channel link to load all its videos, Shorts, live streams, and playlists.'}
+              </p>
+            </div>
+          ) : (
+            <>
+              {renderChannelList(youtubeChannels, false)}
+              {youtubeChannelsHasMore && onLoadMoreYouTubeChannels && (
+                <div className="flex justify-center pt-1 pb-2">
+                  <button
+                    type="button"
+                    disabled={youtubeChannelsLoading}
+                    onClick={onLoadMoreYouTubeChannels}
+                    className="h-9 px-5 rounded-full bg-white/[0.08] hover:bg-white/[0.15] border border-white/[0.10] text-xs font-semibold text-white inline-flex items-center gap-2 disabled:opacity-60 transition-colors"
+                  >
+                    {youtubeChannelsLoading && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                    <span>{es ? 'Cargar más canales' : 'Load more channels'}</span>
+                  </button>
+                </div>
+              )}
+            </>
+          )}
+        </div>
+      ) : activeChip === 'playlists' ? (
         <div className="space-y-3">
           {onAddTrackToPlaylist && (
-            <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 rounded-2xl bg-[#121215] border border-white/[0.08]">
-              <div className="min-w-0">
-                <p className="text-xs font-semibold text-white truncate">
-                  {es
-                    ? 'Buscar playlist y elegir canciones para añadir'
-                    : 'Find a playlist & search songs to add'}
-                </p>
-                <p className="text-[11px] text-zinc-400 truncate">
-                  {es
-                    ? 'Busca cualquier playlist y añade canciones al instante'
-                    : 'Search any playlist and add songs right away'}
-                </p>
-              </div>
+            <div className="flex items-center justify-end">
               <button
                 type="button"
                 onClick={() => {
                   setAdderPlaylistId(null);
                   setAdderModalOpen(true);
                 }}
-                className="min-h-[36px] px-3.5 rounded-full text-xs font-semibold text-black inline-flex items-center gap-1.5 shrink-0"
-                style={{ backgroundColor: accentColor }}
+                className="min-h-[36px] px-4 rounded-full text-xs font-semibold text-black inline-flex items-center gap-1.5 shrink-0 bg-white hover:bg-zinc-100 transition-colors"
               >
                 <Plus className="w-3.5 h-3.5" />
                 <span>{es ? 'Añadir a playlist' : 'Add to playlist'}</span>
@@ -342,7 +520,17 @@ export const SearchView: React.FC<SearchViewProps> = ({
                 {matchedPlaylists.map((pl) => (
                   <div
                     key={pl.id}
-                    {...createCalmTapHandler(() => onOpenCollection({ kind: 'playlist', playlistId: pl.id }))}
+                    {...createTapAndLongPressHandlers(
+                      () => onOpenCollection({ kind: 'playlist', playlistId: pl.id }),
+                      () =>
+                        setItemMenu({
+                          title: pl.name,
+                          subtitle: `${pl.tracks.length} ${translate(lang, 'tracks')}`,
+                          cover: pl.tracks[0]?.cover,
+                          tracks: pl.tracks,
+                          target: { kind: 'playlist', playlistId: pl.id },
+                        })
+                    )}
                     role="button"
                     tabIndex={0}
                     className="flex items-center gap-3.5 px-4 py-3 cursor-pointer hover:bg-white/[0.04] transition-colors select-none touch-pan-y"
@@ -389,13 +577,27 @@ export const SearchView: React.FC<SearchViewProps> = ({
                   key={`sr_art_${art.name}`}
                   role="button"
                   tabIndex={0}
-                  {...createCalmTapHandler(() =>
-                    onOpenCollection({
-                      kind: 'artist',
-                      title: art.name,
-                      cover: art.tracks[0]?.cover,
-                      tracks: art.tracks,
-                    })
+                  {...createTapAndLongPressHandlers(
+                    () =>
+                      onOpenCollection({
+                        kind: 'artist',
+                        title: art.name,
+                        cover: art.tracks[0]?.cover,
+                        tracks: art.tracks,
+                      }),
+                    () =>
+                      setItemMenu({
+                        title: art.name,
+                        subtitle: `${art.tracks.length} ${translate(lang, 'tracks')}`,
+                        cover: art.tracks[0]?.cover,
+                        tracks: art.tracks,
+                        target: {
+                          kind: 'artist',
+                          title: art.name,
+                          cover: art.tracks[0]?.cover,
+                          tracks: art.tracks,
+                        },
+                      })
                   )}
                   className="group relative aspect-square rounded-2xl overflow-hidden bg-zinc-900 border border-white/[0.08] hover:border-white/20 transition-all cursor-pointer select-none shadow-lg touch-pan-y"
                 >
@@ -426,18 +628,9 @@ export const SearchView: React.FC<SearchViewProps> = ({
               ))}
             </div>
             {groupedArtists.length > visibleLimit && (
-              <button
-                type="button"
-                onClick={() => setVisibleLimit((c) => c + 60)}
-                className="w-full min-h-[44px] px-4 rounded-2xl bg-zinc-900/90 hover:bg-zinc-800 border border-white/10 text-xs font-semibold text-zinc-200 inline-flex items-center justify-center gap-2"
-              >
-                <ArrowUp className="w-3.5 h-3.5" style={{ color: accentColor }} />
-                <span>
-                  {es
-                    ? `Cargar más artistas (${groupedArtists.length - visibleLimit} restantes)`
-                    : `Load more artists (${groupedArtists.length - visibleLimit} remaining)`}
-                </span>
-              </button>
+              <div ref={loadSentinelRef} className="h-8 flex items-center justify-center touch-pan-y" aria-hidden="true">
+                <span className="w-1.5 h-1.5 rounded-full bg-white/30 animate-pulse" />
+              </div>
             )}
             {remoteSection('artist')}
           </div>
@@ -456,14 +649,29 @@ export const SearchView: React.FC<SearchViewProps> = ({
                   key={`sr_alb_${alb.name}`}
                   role="button"
                   tabIndex={0}
-                  {...createCalmTapHandler(() =>
-                    onOpenCollection({
-                      kind: 'album',
-                      title: alb.name,
-                      artist: alb.artist,
-                      cover: alb.tracks[0]?.cover,
-                      tracks: alb.tracks,
-                    })
+                  {...createTapAndLongPressHandlers(
+                    () =>
+                      onOpenCollection({
+                        kind: 'album',
+                        title: alb.name,
+                        artist: alb.artist,
+                        cover: alb.tracks[0]?.cover,
+                        tracks: alb.tracks,
+                      }),
+                    () =>
+                      setItemMenu({
+                        title: alb.name,
+                        subtitle: `${alb.artist || ''} · ${alb.tracks.length} ${translate(lang, 'tracks')}`,
+                        cover: alb.tracks[0]?.cover,
+                        tracks: alb.tracks,
+                        target: {
+                          kind: 'album',
+                          title: alb.name,
+                          artist: alb.artist,
+                          cover: alb.tracks[0]?.cover,
+                          tracks: alb.tracks,
+                        },
+                      })
                   )}
                   className="group relative aspect-square rounded-2xl overflow-hidden bg-zinc-900 border border-white/[0.08] hover:border-white/20 transition-all cursor-pointer select-none shadow-lg touch-pan-y"
                 >
@@ -494,18 +702,9 @@ export const SearchView: React.FC<SearchViewProps> = ({
               ))}
             </div>
             {groupedAlbums.length > visibleLimit && (
-              <button
-                type="button"
-                onClick={() => setVisibleLimit((c) => c + 60)}
-                className="w-full min-h-[44px] px-4 rounded-2xl bg-zinc-900/90 hover:bg-zinc-800 border border-white/10 text-xs font-semibold text-zinc-200 inline-flex items-center justify-center gap-2"
-              >
-                <ArrowUp className="w-3.5 h-3.5" style={{ color: accentColor }} />
-                <span>
-                  {es
-                    ? `Cargar más álbumes (${groupedAlbums.length - visibleLimit} restantes)`
-                    : `Load more albums (${groupedAlbums.length - visibleLimit} remaining)`}
-                </span>
-              </button>
+              <div ref={loadSentinelRef} className="h-8 flex items-center justify-center touch-pan-y" aria-hidden="true">
+                <span className="w-1.5 h-1.5 rounded-full bg-white/30 animate-pulse" />
+              </div>
             )}
           </div>
         )
@@ -523,14 +722,18 @@ export const SearchView: React.FC<SearchViewProps> = ({
           <p className="text-xs text-zinc-400">{es ? 'Sin resultados' : translate(lang, 'noResults')}</p>
         </div>
       ) : (
-        <div className="space-y-2.5">
+        <div className="space-y-3">
+          {activeChip === 'all' && youtubeChannels.length > 0 && renderChannelList(youtubeChannels, true)}
           <div className="divide-y divide-white/[0.05] rounded-2xl bg-[#0e0e10] border border-white/[0.06] overflow-hidden">
             {safeTracks.slice(0, visibleLimit).map((track, idx) => {
               const active = track.id === currentTrackId;
               return (
                 <div
                   key={`${track.id}_${idx}`}
-                  {...createCalmTapHandler(() => onPlayQueue(safeTracks, idx))}
+                  {...createTapAndLongPressHandlers(
+                    () => onPlayQueue(safeTracks, idx),
+                    () => onOpenContext(track)
+                  )}
                   role="button"
                   tabIndex={0}
                   className={`flex items-center gap-3.5 px-4 py-2.5 cursor-pointer hover:bg-white/[0.04] transition-colors select-none touch-pan-y ${
@@ -579,44 +782,11 @@ export const SearchView: React.FC<SearchViewProps> = ({
             })}
           </div>
 
-          <div
-            ref={loadSentinelRef}
-            onTouchStart={(e) => {
-              if (e.touches.length !== 1) return;
-              swipeUpStartRef.current = {
-                x: e.touches[0].clientX,
-                y: e.touches[0].clientY,
-                time: Date.now(),
-              };
-            }}
-            onTouchEnd={(e) => {
-              const st = swipeUpStartRef.current;
-              swipeUpStartRef.current = null;
-              if (!st || e.changedTouches.length !== 1) return;
-              const t = e.changedTouches[0];
-              const dy = t.clientY - st.y;
-              const dx = t.clientX - st.x;
-              if (dy < -36 && Math.abs(dy) > Math.abs(dx) && Date.now() - st.time < 900) {
-                setVisibleLimit((c) => c + 60);
-              }
-            }}
-            className="touch-pan-y"
-          >
-            {safeTracks.length > visibleLimit && (
-              <button
-                type="button"
-                onClick={() => setVisibleLimit((c) => c + 60)}
-                className="w-full min-h-[44px] px-4 rounded-2xl bg-zinc-900/90 hover:bg-zinc-800 border border-white/10 text-xs font-semibold text-zinc-200 inline-flex items-center justify-center gap-2"
-              >
-                <ArrowUp className="w-3.5 h-3.5" style={{ color: accentColor }} />
-                <span>
-                  {resolveLanguage(lang) === 'es'
-                    ? `Desliza arriba o pulsa para cargar más (${safeTracks.length - visibleLimit} restantes)`
-                    : `Swipe up or tap to load more (${safeTracks.length - visibleLimit} remaining)`}
-                </span>
-              </button>
-            )}
-          </div>
+          {safeTracks.length > visibleLimit && (
+            <div ref={loadSentinelRef} className="h-8 flex items-center justify-center touch-pan-y" aria-hidden="true">
+              <span className="w-1.5 h-1.5 rounded-full bg-white/30 animate-pulse" />
+            </div>
+          )}
         </div>
       )}
       {onAddTrackToPlaylist && (
@@ -633,6 +803,107 @@ export const SearchView: React.FC<SearchViewProps> = ({
           onCreatePlaylist={onCreatePlaylist}
         />
       )}
+
+      {itemMenu && (() => {
+        const chars = summarizeCollectionCharacteristics(itemMenu.tracks, es);
+        return (
+          <div
+            className="fixed inset-0 z-[95] bg-black/75 backdrop-blur-sm flex items-end sm:items-center justify-center p-3 sm:p-6"
+            onClick={() => setItemMenu(null)}
+          >
+            <div
+              className="w-full max-w-md rounded-3xl bg-[#141417] border border-white/15 p-4 space-y-2 shadow-2xl"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="flex items-start gap-3 pb-2.5 border-b border-white/10">
+                <div className="w-14 h-14 rounded-2xl overflow-hidden bg-zinc-900 shrink-0 border border-white/10">
+                  <CoverArt
+                    track={itemMenu.tracks[0]}
+                    src={itemMenu.cover}
+                    alt={itemMenu.title}
+                    className="w-full h-full"
+                    rounded="rounded-2xl"
+                  />
+                </div>
+                <div className="min-w-0 flex-1">
+                  <p className="text-sm font-bold text-white truncate">{itemMenu.title}</p>
+                  {itemMenu.subtitle && (
+                    <p className="text-xs text-zinc-400 truncate mt-0.5">{itemMenu.subtitle}</p>
+                  )}
+                  {chars.trackCount > 0 && (
+                    <div className="flex flex-wrap items-center gap-1 mt-2">
+                      <span className="px-2 py-0.5 rounded-md bg-white/[0.07] text-[10px] font-semibold text-zinc-200 font-mono-tabular">
+                        {chars.trackCount} {es ? 'pistas' : 'tracks'}
+                      </span>
+                      {chars.totalDurationLabel && (
+                        <span className="px-2 py-0.5 rounded-md bg-white/[0.07] text-[10px] font-semibold text-zinc-200 font-mono-tabular">
+                          {chars.totalDurationLabel}
+                        </span>
+                      )}
+                      {chars.codecSummary.map((c) => (
+                        <span
+                          key={c}
+                          className="px-2 py-0.5 rounded-md bg-sky-500/15 text-[10px] font-bold text-sky-300 font-mono-tabular"
+                        >
+                          {c}
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setItemMenu(null)}
+                  className="w-9 h-9 rounded-full hover:bg-white/10 text-zinc-400 hover:text-white flex items-center justify-center shrink-0"
+                  aria-label={es ? 'Cerrar' : 'Close'}
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  const t = itemMenu.target;
+                  setItemMenu(null);
+                  onOpenCollection(t);
+                }}
+                className="w-full px-3.5 py-3 rounded-2xl hover:bg-white/10 text-sm font-medium text-white flex items-center gap-3 text-left transition-colors"
+              >
+                <ExternalLink className="w-4 h-4 shrink-0" style={{ color: accentColor }} />
+                <span>{es ? 'Ver canciones y carátulas' : 'View songs & covers'}</span>
+              </button>
+              {itemMenu.tracks.length > 0 && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const list = itemMenu.tracks;
+                      setItemMenu(null);
+                      onPlayQueue(list, 0);
+                    }}
+                    className="w-full px-3.5 py-3 rounded-2xl hover:bg-white/10 text-sm font-medium text-white flex items-center gap-3 text-left transition-colors"
+                  >
+                    <Play className="w-4 h-4 shrink-0 text-zinc-300" />
+                    <span>{translate(lang, 'playAll')}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const list = [...itemMenu.tracks].sort(() => Math.random() - 0.5);
+                      setItemMenu(null);
+                      onPlayQueue(list, 0);
+                    }}
+                    className="w-full px-3.5 py-3 rounded-2xl hover:bg-white/10 text-sm font-medium text-white flex items-center gap-3 text-left transition-colors"
+                  >
+                    <Shuffle className="w-4 h-4 shrink-0 text-zinc-300" />
+                    <span>{es ? 'Reproducir en aleatorio' : 'Shuffle play'}</span>
+                  </button>
+                </>
+              )}
+            </div>
+          </div>
+        );
+      })()}
     </div>
   );
 };

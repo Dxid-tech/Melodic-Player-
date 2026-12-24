@@ -2715,7 +2715,7 @@ export const FullPlayerDrawer: React.FC<FullPlayerDrawerProps> = ({
                   type="button"
                   disabled={infinityLoading || stationLoading}
                   onClick={onLoadMoreSimilar}
-                  className="min-h-[44px] px-3 rounded-2xl bg-white/[0.08] hover:bg-white/[0.14] border border-white/10 text-xs font-semibold text-white flex items-center justify-center gap-2 transition-colors disabled:opacity-50"
+                  className="min-h-[42px] px-3.5 rounded-full bg-white/[0.08] hover:bg-white/[0.14] text-xs font-semibold text-white flex items-center justify-center gap-2 transition-colors disabled:opacity-50"
                 >
                   <Plus className={`w-4 h-4 ${infinityLoading ? 'animate-spin' : ''}`} />
                   <span className="truncate">
@@ -2732,12 +2732,11 @@ export const FullPlayerDrawer: React.FC<FullPlayerDrawerProps> = ({
                 <button
                   type="button"
                   onClick={onToggleInfinityQueue}
-                  className={`min-h-[44px] px-3 rounded-2xl border text-xs font-semibold flex items-center justify-center gap-2 transition-colors ${
+                  className={`min-h-[42px] px-3.5 rounded-full text-xs font-semibold flex items-center justify-center gap-2 transition-colors ${
                     infinityQueue
-                      ? 'bg-white/15 border-white/25 text-white'
-                      : 'bg-white/[0.05] border-white/10 text-zinc-400 hover:text-white'
+                      ? 'bg-white/20 text-white'
+                      : 'bg-white/[0.06] text-zinc-400 hover:text-white'
                   }`}
-                  style={infinityQueue ? { borderColor: `${accentColor}88`, color: accentColor } : undefined}
                 >
                   <InfinityIcon className="w-4 h-4" />
                   <span className="truncate">{es ? 'Cola infinita' : 'Infinity queue'}</span>

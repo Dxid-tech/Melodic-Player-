@@ -2,6 +2,7 @@ import { parseM3uContent } from './importers';
 import { getGoogleYouTubeToken } from './googleAuth';
 import { fetchYtmSessionStatus, loadYtmCookie, syncYtmLibraryFromSession, syncYtmWithGoogleToken } from './ytmLibrary';
 import { fetchMetrolistStatus, syncMetrolistLibrary } from './metrolistLibrary';
+import { safeApiFetchJson } from './directResolver';
 import type { StreamingPluginEntry, StreamingPluginId, Track } from '../types';
 
 export interface StreamingPluginMeta {
@@ -697,15 +698,50 @@ export async function syncStreamingPlugin(
     // 7. Custom M3U / Stream feed
     if (entry.pluginId === 'custom_m3u') {
       if (!baseUrl) return { ok: false, tracks: [], error: 'Missing M3U/URL' };
-      const controller = new AbortController();
-      const timer = window.setTimeout(() => controller.abort(), 8000);
-      const res = await fetch(baseUrl, { signal: controller.signal });
-      window.clearTimeout(timer);
-      if (!res.ok) return { ok: false, tracks: [], error: `HTTP ${res.status}` };
-      const text = await res.text();
-      const parsed = parseM3uContent(text);
-      if (parsed.length) {
-        return { ok: true, tracks: parsed };
+      const looksLikePlaylist = /\.(m3u8?|pls|txt)(\?|$)/i.test(baseUrl);
+      if (looksLikePlaylist) {
+        const proxyPayload = await safeApiFetchJson<{ text?: string }>('/api/fetch-text', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ url: baseUrl }),
+          timeoutMs: 4500,
+        });
+        let text = String(proxyPayload?.text || '');
+        if (!text) {
+          const controller = new AbortController();
+          const timer = window.setTimeout(() => controller.abort(), 8000);
+          try {
+            const res = await fetch(baseUrl, { signal: controller.signal });
+            if (res.ok) text = await res.text();
+          } finally {
+            window.clearTimeout(timer);
+          }
+        }
+        if (text) {
+          const parsed = parseM3uContent(text);
+          if (parsed.length) {
+            return { ok: true, tracks: parsed };
+          }
+          const plsMatch = text.match(/^File\d+\s*=\s*(https?:\/\/\S+)/im);
+          if (plsMatch?.[1]) {
+            return {
+              ok: true,
+              tracks: [
+                {
+                  id: `plg_url_${entry.id}`,
+                  title: entry.name,
+                  artist: 'Stream Plugin',
+                  album: entry.name,
+                  folder: entry.name,
+                  platform: 'radio',
+                  src: plsMatch[1].trim(),
+                  duration: 0,
+                  addedAt: now,
+                },
+              ],
+            };
+          }
+        }
       }
       return {
         ok: true,

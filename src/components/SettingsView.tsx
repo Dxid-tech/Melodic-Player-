@@ -3793,7 +3793,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   />
                   <div className="min-w-0">
                     <p className="font-display text-lg font-bold text-white truncate">Melodic Android APK</p>
-                    <p className="text-xs text-zinc-400">app.melodic.player · Version 2.0.5 · SDK 24–35</p>
+                    <p className="text-xs text-zinc-400">app.melodic.player · Version 2.0.8 · SDK 24–35</p>
                   </div>
                 </div>
                 <span className="px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-amber-500/15 text-amber-300 border border-amber-500/30 shrink-0">
@@ -4282,7 +4282,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         <M3Row
           icon={Smartphone}
           label={es ? 'Android APK y servidor' : 'Android APK & server'}
-          value={apkRuntime ? 'APK Native' : 'Version 2.0.5'}
+          value={apkRuntime ? 'APK Native' : 'Version 2.0.8'}
           accentColor={accentColor}
           onClick={() => openSub('app_info')}
         />

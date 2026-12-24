@@ -1,19 +1,30 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   ArrowUpDown,
   CheckSquare,
   ChevronRight,
   ChevronsDownUp,
+  ExternalLink,
   Folder,
   FolderOpen,
   Home,
   LayoutGrid,
   List,
+  MoreVertical,
+  Pencil,
   Square,
   Trash2,
   X,
 } from 'lucide-react';
 import type { CollectionDetailTarget } from './CollectionDetailView';
+import { RenameItemModal } from './RenameItemModal';
+import {
+  LIBRARY_LABELS_EVENT,
+  readLibraryLabels,
+  saveLibraryLabel,
+  summarizeCollectionCharacteristics,
+} from '../lib/libraryLabels';
+import { createTapAndLongPressHandlers } from '../lib/touchGuard';
 import type { Track } from '../types';
 
 interface FolderTreeProps {
@@ -62,6 +73,21 @@ export const FolderTree: React.FC<FolderTreeProps> = ({
   const [confirmBulk, setConfirmBulk] = useState(false);
   const [viewMode, setViewMode] = useState<'list' | 'grid'>('grid');
   const [sortMode, setSortMode] = useState<'name-asc' | 'name-desc' | 'count-desc'>('name-asc');
+  const [labels, setLabels] = useState<Record<string, string>>(() => readLibraryLabels());
+  const [menuNode, setMenuNode] = useState<Node | null>(null);
+  const [renameNode, setRenameNode] = useState<Node | null>(null);
+
+  useEffect(() => {
+    const sync = () => setLabels(readLibraryLabels());
+    window.addEventListener(LIBRARY_LABELS_EVENT, sync);
+    return () => window.removeEventListener(LIBRARY_LABELS_EVENT, sync);
+  }, []);
+
+  const getDisplayName = (node: Node) => {
+    const key = `ft_${node.path.join('/')}`;
+    const custom = labels[key];
+    return custom && custom.trim() ? custom.trim() : node.name;
+  };
 
   const root = useMemo(() => {
     const r = newNode('', []);
@@ -96,7 +122,10 @@ export const FolderTree: React.FC<FolderTreeProps> = ({
     if (sortMode === 'count-desc' && b.total.length !== a.total.length) {
       return b.total.length - a.total.length;
     }
-    const cmp = a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' });
+    const cmp = getDisplayName(a).localeCompare(getDisplayName(b), undefined, {
+      numeric: true,
+      sensitivity: 'base',
+    });
     return sortMode === 'name-desc' ? -cmp : cmp;
   });
 
@@ -150,6 +179,9 @@ export const FolderTree: React.FC<FolderTreeProps> = ({
     setSelectedKeys(new Set());
     setConfirmBulk(false);
   };
+
+  const menuChars = menuNode ? summarizeCollectionCharacteristics(menuNode.total, es) : null;
+  const renameKey = renameNode ? `ft_${renameNode.path.join('/')}` : '';
 
   return (
     <div className="space-y-3">
@@ -290,78 +322,105 @@ export const FolderTree: React.FC<FolderTreeProps> = ({
           <Home className="w-3 h-3" />
           {es ? 'Raíz' : 'Root'}
         </button>
-        {path.map((seg, i) => (
-          <React.Fragment key={`${i}_${seg}`}>
-            <ChevronRight className="w-3 h-3" />
-            <button
-              type="button"
-              onClick={() => {
-                setPath(path.slice(0, i + 1));
-                setConfirmKey(null);
-                exitSelect();
-              }}
-              className="px-2 py-1 rounded-full bg-white/10 text-zinc-100 max-w-[40vw] truncate"
-            >
-              {seg}
-            </button>
-          </React.Fragment>
-        ))}
+        {path.map((seg, i) => {
+          const crumbKey = `ft_${path.slice(0, i + 1).join('/')}`;
+          const crumbLabel = labels[crumbKey]?.trim() || seg;
+          return (
+            <React.Fragment key={`${i}_${seg}`}>
+              <ChevronRight className="w-3 h-3" />
+              <button
+                type="button"
+                onClick={() => {
+                  setPath(path.slice(0, i + 1));
+                  setConfirmKey(null);
+                  exitSelect();
+                }}
+                className="px-2 py-1 rounded-full bg-white/10 text-zinc-100 max-w-[40vw] truncate"
+              >
+                {crumbLabel}
+              </button>
+            </React.Fragment>
+          );
+        })}
       </div>
 
       <div className={viewMode === 'grid' ? 'grid grid-cols-2 gap-2' : 'space-y-2'}>
         {children.map((child) => {
           const key = child.path.join('/');
+          const displayName = getDisplayName(child);
           const checked = selectedKeys.has(key);
-          const isConfirming = confirmKey === key;
+
+          const openFolder = () => {
+            if (selectMode) {
+              toggleSelect(key);
+            } else if (child.children.size > 0) {
+              setPath(child.path);
+            } else {
+              onOpenCollection({ kind: 'folder', title: displayName, tracks: child.total });
+            }
+          };
+
+          const gestureProps = createTapAndLongPressHandlers(
+            openFolder,
+            () => {
+              if (!selectMode) {
+                setConfirmKey(null);
+                setMenuNode(child);
+              }
+            }
+          );
 
           if (viewMode === 'grid') {
             return (
               <div
                 key={key}
-                className={`rounded-xl border px-3 py-2.5 flex items-center gap-2 transition-colors ${
+                role="button"
+                tabIndex={0}
+                {...gestureProps}
+                className={`rounded-xl border px-3 py-2.5 flex items-center gap-2 transition-colors cursor-pointer select-none ${
                   checked
                     ? 'bg-rose-500/12 border-rose-500/40'
                     : 'bg-zinc-900/75 border-white/10 hover:border-white/20'
                 }`}
               >
-                <button
-                  type="button"
-                  onClick={() => {
-                    if (selectMode) {
-                      toggleSelect(key);
-                    } else if (child.children.size > 0) {
-                      setPath(child.path);
-                    } else {
-                      onOpenCollection({ kind: 'folder', title: child.name, tracks: child.total });
-                    }
-                  }}
-                  className="flex items-center gap-2.5 min-w-0 flex-1 text-left"
-                >
-                  {selectMode ? (
-                    <span className="shrink-0 text-rose-400">
-                      {checked ? (
-                        <CheckSquare className="w-4 h-4" />
-                      ) : (
-                        <Square className="w-4 h-4 text-zinc-500" />
-                      )}
-                    </span>
-                  ) : (
-                    <Folder
-                      className="w-5 h-5 shrink-0"
-                      style={{
-                        color: child.children.size > 0 ? accentColor : '#a1a1aa',
-                        fill: child.children.size > 0 ? `${accentColor}33` : 'rgba(161,161,170,0.25)',
-                      }}
-                    />
-                  )}
-                  <div className="min-w-0 flex-1">
-                    <p className="text-xs font-semibold text-white truncate">{child.name}</p>
-                    <p className="text-[10px] text-zinc-400 truncate font-mono-tabular">
-                      {child.total.length}
-                      {child.children.size > 0 ? ` · ${child.children.size} sub.` : ''}
-                    </p>
-                  </div>
-                </button>
+                {selectMode ? (
+                  <span className="shrink-0 text-rose-400">
+                    {checked ? (
+                      <CheckSquare className="w-4 h-4" />
+                    ) : (
+                      <Square className="w-4 h-4 text-zinc-500" />
+                    )}
+                  </span>
+                ) : (
+                  <Folder
+                    className="w-5 h-5 shrink-0"
+                    style={{
+                      color: child.children.size > 0 ? accentColor : '#a1a1aa',
+                      fill: child.children.size > 0 ? `${accentColor}33` : 'rgba(161,161,170,0.25)',
+                    }}
+                  />
+                )}
+                <div className="min-w-0 flex-1">
+                  <p className="text-xs font-semibold text-white truncate">{displayName}</p>
+                  <p className="text-[10px] text-zinc-400 truncate font-mono-tabular">
+                    {child.total.length}
+                    {child.children.size > 0 ? ` · ${child.children.size} sub.` : ''}
+                  </p>
+                </div>
+                {!selectMode && (
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setConfirmKey(null);
+                      setMenuNode(child);
+                    }}
+                    className="w-7 h-7 rounded-full hover:bg-white/10 text-zinc-400 hover:text-white flex items-center justify-center shrink-0"
+                    aria-label={es ? `Opciones de ${displayName}` : `Options for ${displayName}`}
+                  >
+                    <MoreVertical className="w-3.5 h-3.5" />
+                  </button>
+                )}
               </div>
             );
           }
@@ -369,20 +428,16 @@ export const FolderTree: React.FC<FolderTreeProps> = ({
           return (
             <div
               key={key}
-              className={`rounded-2xl border px-4 py-3 flex items-center justify-between gap-2.5 transition-colors ${
+              role="button"
+              tabIndex={0}
+              {...gestureProps}
+              className={`rounded-2xl border px-4 py-3 flex items-center justify-between gap-2.5 transition-colors cursor-pointer select-none ${
                 checked
                   ? 'bg-rose-500/10 border-rose-500/40'
-                  : 'bg-zinc-900/75 border-white/10'
+                  : 'bg-zinc-900/75 border-white/10 hover:border-white/20'
               }`}
             >
-              <button
-                type="button"
-                onClick={() => {
-                  if (selectMode) toggleSelect(key);
-                  else setPath(child.path);
-                }}
-                className="flex items-center gap-3 min-w-0 flex-1 text-left"
-              >
+              <div className="flex items-center gap-3 min-w-0 flex-1 text-left">
                 {selectMode ? (
                   <span className="shrink-0 text-rose-400">
                     {checked ? (
@@ -397,94 +452,237 @@ export const FolderTree: React.FC<FolderTreeProps> = ({
                   </div>
                 )}
                 <div className="min-w-0">
-                  <p className="text-sm font-semibold text-white truncate">{child.name}</p>
+                  <p className="text-sm font-semibold text-white truncate">{displayName}</p>
                   <p className="text-xs text-zinc-400 truncate">
                     {child.total.length} {es ? 'pistas' : 'tracks'}
                     {child.children.size > 0 &&
                       ` · ${child.children.size} ${es ? 'subcarpetas' : 'subfolders'}`}
                   </p>
                 </div>
-              </button>
+              </div>
 
               {!selectMode && (
-                <>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      onOpenCollection({ kind: 'folder', title: child.name, tracks: child.total })
-                    }
-                    className="min-h-[34px] px-3 rounded-full text-[11px] font-semibold text-zinc-950 shrink-0"
-                    style={{ backgroundColor: accentColor }}
-                  >
-                    {es ? 'Abrir' : 'Open'}
-                  </button>
-                  {isConfirming ? (
-                    <div className="flex items-center gap-1 shrink-0">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          onRemoveTracks(child.total);
-                          setConfirmKey(null);
-                          setPath((p) => (p.join('/').startsWith(key) ? p.slice(0, child.path.length - 1) : p));
-                        }}
-                        className="min-h-[32px] px-2.5 rounded-full bg-rose-500 text-[11px] font-bold text-white"
-                      >
-                        {es ? 'Eliminar' : 'Delete'}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setConfirmKey(null)}
-                        className="min-w-[30px] min-h-[30px] rounded-full bg-white/10 text-zinc-300 flex items-center justify-center"
-                        aria-label="Cancel"
-                      >
-                        <X className="w-3.5 h-3.5" />
-                      </button>
-                    </div>
-                  ) : (
-                    <button
-                      type="button"
-                      aria-label={es ? 'Eliminar carpeta de la biblioteca' : 'Remove folder from library'}
-                      onClick={() => setConfirmKey(key)}
-                      className="min-w-[34px] min-h-[34px] rounded-full bg-rose-500/15 hover:bg-rose-500/25 text-rose-400 flex items-center justify-center shrink-0"
-                    >
-                      <Trash2 className="w-4 h-4" />
-                    </button>
-                  )}
-                </>
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setConfirmKey(null);
+                    setMenuNode(child);
+                  }}
+                  className="w-9 h-9 rounded-full hover:bg-white/10 text-zinc-300 hover:text-white flex items-center justify-center shrink-0"
+                  aria-label={es ? `Opciones de ${displayName}` : `Options for ${displayName}`}
+                >
+                  <MoreVertical className="w-4 h-4" />
+                </button>
               )}
             </div>
           );
         })}
       </div>
 
-      <div className="space-y-2">
+      {current.own.length > 0 && (
+        <button
+          type="button"
+          onClick={() =>
+            onOpenCollection({
+              kind: 'folder',
+              title: current.name ? getDisplayName(current) : es ? 'Biblioteca' : 'Library',
+              tracks: current.own,
+            })
+          }
+          className="w-full rounded-2xl bg-zinc-900/75 border border-white/10 px-4 py-3 flex items-center gap-3 text-left"
+        >
+          <div className="w-10 h-10 rounded-xl bg-white/10 flex items-center justify-center shrink-0">
+            <FolderOpen className="w-5 h-5 text-white" />
+          </div>
+          <div className="min-w-0">
+            <p className="text-sm font-semibold text-white truncate">
+              {es ? 'Pistas en esta carpeta' : 'Tracks in this folder'}
+            </p>
+            <p className="text-xs text-zinc-400">
+              {current.own.length} {es ? 'pistas' : 'tracks'}
+            </p>
+          </div>
+        </button>
+      )}
 
-        {current.own.length > 0 && (
-          <button
-            type="button"
-            onClick={() =>
-              onOpenCollection({
-                kind: 'folder',
-                title: current.name || (es ? 'Biblioteca' : 'Library'),
-                tracks: current.own,
-              })
-            }
-            className="w-full rounded-2xl bg-zinc-900/75 border border-white/10 px-4 py-3 flex items-center gap-3 text-left"
+      {/* Folder Options & Characteristics Sheet */}
+      {menuNode && menuChars && (
+        <div
+          className="fixed inset-0 z-[95] bg-black/75 backdrop-blur-sm flex items-end sm:items-center justify-center p-3 sm:p-6"
+          onClick={() => {
+            setMenuNode(null);
+            setConfirmKey(null);
+          }}
+        >
+          <div
+            className="w-full max-w-md rounded-3xl bg-[#141417] border border-white/15 p-4 space-y-2 shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
           >
-            <div className="w-10 h-10 rounded-xl bg-white/10 flex items-center justify-center shrink-0">
-              <FolderOpen className="w-5 h-5 text-white" />
+            <div className="flex items-start gap-3 pb-2.5 border-b border-white/10">
+              <div className="w-12 h-12 rounded-xl bg-white/10 border border-white/10 flex items-center justify-center shrink-0">
+                <Folder className="w-6 h-6" style={{ color: accentColor }} />
+              </div>
+              <div className="min-w-0 flex-1">
+                <p className="text-sm font-bold text-white truncate">{getDisplayName(menuNode)}</p>
+                <p className="text-xs text-zinc-400 truncate mt-0.5">
+                  {menuNode.path.join(' / ')}
+                </p>
+                <div className="flex flex-wrap items-center gap-1.5 mt-2">
+                  <span className="px-2 py-0.5 rounded-md bg-white/[0.07] text-[10px] font-semibold text-zinc-200 font-mono-tabular">
+                    {menuChars.trackCount} {es ? 'pistas' : 'tracks'}
+                  </span>
+                  {menuNode.children.size > 0 && (
+                    <span className="px-2 py-0.5 rounded-md bg-white/[0.07] text-[10px] font-semibold text-zinc-200 font-mono-tabular">
+                      {menuNode.children.size} {es ? 'subcarpetas' : 'subfolders'}
+                    </span>
+                  )}
+                  {menuChars.totalDurationLabel && (
+                    <span className="px-2 py-0.5 rounded-md bg-white/[0.07] text-[10px] font-semibold text-zinc-200 font-mono-tabular">
+                      {menuChars.totalDurationLabel}
+                    </span>
+                  )}
+                  {menuChars.totalSizeLabel && (
+                    <span className="px-2 py-0.5 rounded-md bg-white/[0.07] text-[10px] font-semibold text-zinc-200 font-mono-tabular">
+                      {menuChars.totalSizeLabel}
+                    </span>
+                  )}
+                  {menuChars.codecSummary.map((c) => (
+                    <span
+                      key={c}
+                      className="px-2 py-0.5 rounded-md bg-sky-500/15 text-[10px] font-bold text-sky-300 font-mono-tabular"
+                    >
+                      {c}
+                    </span>
+                  ))}
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setMenuNode(null);
+                  setConfirmKey(null);
+                }}
+                className="w-8 h-8 rounded-full hover:bg-white/10 text-zinc-400 hover:text-white flex items-center justify-center shrink-0"
+                aria-label={es ? 'Cerrar' : 'Close'}
+              >
+                <X className="w-4 h-4" />
+              </button>
             </div>
-            <div className="min-w-0">
-              <p className="text-sm font-semibold text-white truncate">
-                {es ? 'Pistas en esta carpeta' : 'Tracks in this folder'}
-              </p>
-              <p className="text-xs text-zinc-400">
-                {current.own.length} {es ? 'pistas' : 'tracks'}
-              </p>
-            </div>
-          </button>
-        )}
-      </div>
+
+            {menuNode.children.size > 0 && (
+              <button
+                type="button"
+                onClick={() => {
+                  const nextPath = menuNode.path;
+                  setMenuNode(null);
+                  setPath(nextPath);
+                }}
+                className="w-full px-3.5 py-3 rounded-2xl hover:bg-white/10 text-sm font-medium text-white flex items-center gap-3 text-left transition-colors"
+              >
+                <FolderOpen className="w-4 h-4 shrink-0" style={{ color: accentColor }} />
+                <span>{es ? 'Explorar subcarpetas' : 'Browse subfolders'}</span>
+              </button>
+            )}
+
+            <button
+              type="button"
+              onClick={() => {
+                const target = menuNode;
+                setMenuNode(null);
+                onOpenCollection({
+                  kind: 'folder',
+                  title: getDisplayName(target),
+                  tracks: target.total,
+                });
+              }}
+              className="w-full px-3.5 py-3 rounded-2xl hover:bg-white/10 text-sm font-medium text-white flex items-center gap-3 text-left transition-colors"
+            >
+              <ExternalLink className="w-4 h-4 shrink-0 text-zinc-300" />
+              <span>{es ? 'Ver canciones y carátulas' : 'View songs & covers'}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                const target = menuNode;
+                setMenuNode(null);
+                setRenameNode(target);
+              }}
+              className="w-full px-3.5 py-3 rounded-2xl hover:bg-white/10 text-sm font-medium text-white flex items-center gap-3 text-left transition-colors"
+            >
+              <Pencil className="w-4 h-4 shrink-0 mix-neon-icon" />
+              <span>{es ? 'Cambiar nombre de carpeta' : 'Rename folder'}</span>
+            </button>
+
+            {confirmKey === menuNode.path.join('/') ? (
+              <div className="flex items-center justify-between gap-2 px-3.5 py-2.5 rounded-2xl bg-rose-500/15 border border-rose-500/30">
+                <span className="text-xs font-semibold text-rose-200">
+                  {es
+                    ? `¿Eliminar ${menuNode.total.length} pistas?`
+                    : `Remove ${menuNode.total.length} tracks?`}
+                </span>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const target = menuNode;
+                      const key = target.path.join('/');
+                      onRemoveTracks(target.total);
+                      setMenuNode(null);
+                      setConfirmKey(null);
+                      setPath((p) => (p.join('/').startsWith(key) ? p.slice(0, target.path.length - 1) : p));
+                    }}
+                    className="min-h-[32px] px-3 rounded-full bg-rose-500 text-xs font-bold text-white"
+                  >
+                    {es ? 'Sí' : 'Yes'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setConfirmKey(null)}
+                    className="min-h-[32px] px-3 rounded-full bg-white/10 text-xs font-semibold text-zinc-200"
+                  >
+                    {es ? 'No' : 'No'}
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <button
+                type="button"
+                onClick={() => setConfirmKey(menuNode.path.join('/'))}
+                className="w-full px-3.5 py-3 rounded-2xl hover:bg-rose-500/15 text-sm font-medium text-rose-300 flex items-center gap-3 text-left transition-colors"
+              >
+                <Trash2 className="w-4 h-4 shrink-0" />
+                <span>{es ? 'Eliminar carpeta de biblioteca' : 'Remove folder from library'}</span>
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
+      <RenameItemModal
+        isOpen={Boolean(renameNode)}
+        es={es}
+        title={es ? 'Cambiar nombre de carpeta' : 'Rename folder'}
+        description={
+          es
+            ? 'La carpeta conserva todas sus subcarpetas, pistas y ubicación original.'
+            : 'The folder keeps all its subfolders, tracks, and original location.'
+        }
+        initialValue={renameNode ? getDisplayName(renameNode) : ''}
+        placeholder={renameNode?.name}
+        accentColor={accentColor}
+        canRestore={Boolean(renameKey && labels[renameKey])}
+        onRestore={() => {
+          if (renameKey) setLabels(saveLibraryLabel(renameKey, ''));
+          setRenameNode(null);
+        }}
+        onSave={(next) => {
+          if (renameKey) setLabels(saveLibraryLabel(renameKey, next));
+          setRenameNode(null);
+        }}
+        onClose={() => setRenameNode(null)}
+      />
     </div>
   );
 };

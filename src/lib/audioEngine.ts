@@ -30,6 +30,48 @@ function safeGetStorage(key: string): string | null {
   }
 }
 
+function isLoopbackHttpUrl(src: string): boolean {
+  return /^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?(\/|$)/i.test(src);
+}
+
+function isProxiedStreamUrl(src: string): boolean {
+  if (src.includes('/api/audio-proxy?')) return true;
+  if (isLoopbackHttpUrl(src) && src.includes('/proxy?')) return true;
+  return false;
+}
+
+function isMixedContentHttpUrl(src: string): boolean {
+  if (typeof window === 'undefined') return false;
+  if (window.location.protocol !== 'https:') return false;
+  return /^http:\/\//i.test(src) && !isLoopbackHttpUrl(src);
+}
+
+function extractPlayableStreamFromPlaylistText(text: string): string | null {
+  const lines = String(text || '')
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+  for (const line of lines) {
+    const plsMatch = line.match(/^File\d+\s*=\s*(https?:\/\/\S+)/i);
+    if (plsMatch?.[1]) return plsMatch[1].trim();
+  }
+  for (const line of lines) {
+    if (!line.startsWith('#') && /^https?:\/\/\S+/i.test(line)) {
+      return line.trim();
+    }
+  }
+  return null;
+}
+
+function formatMediaElementError(el: HTMLAudioElement, isBlob: boolean): string {
+  if (isBlob) return 'Archivo local expirado; usa Recuperar en Biblioteca';
+  const code = el.error?.code;
+  if (code === 2) return 'Error de red al conectar con el stream HTTP';
+  if (code === 3) return 'Error al decodificar el audio del stream';
+  if (code === 4) return 'Formato o URL de stream HTTP no compatible';
+  return 'No se pudo cargar el stream de audio';
+}
+
 interface YtPlayerInstance {
   playVideo?: () => void;
   pauseVideo?: () => void;
@@ -350,8 +392,10 @@ class MelodicAudioEngine {
   private mediaSessionEnabled = true;
   private activeLoadSeq = 0;
   private localRecoverySeq = -1;
+  private streamAutoRecoverSeq = -1;
   private fallbackYtIdOnStreamError: string | null = null;
   private fallbackYtMetaOnStreamError: { title?: string; artist?: string; duration?: number } | null = null;
+  private fallbackMetaOnStreamError: { title?: string; artist?: string; duration?: number } | null = null;
   private remoteContentLength = 0;
   private currentMeta: { title: string; artist: string; album: string; cover: string } = {
     title: 'Melodic',
@@ -1940,6 +1984,19 @@ class MelodicAudioEngine {
         return;
       }
 
+      if (
+        !el.src.startsWith('blob:') &&
+        this.fallbackMetaOnStreamError &&
+        this.streamAutoRecoverSeq !== seqAtErr &&
+        (this.fallbackMetaOnStreamError.title || this.fallbackMetaOnStreamError.artist)
+      ) {
+        this.streamAutoRecoverSeq = seqAtErr;
+        const metaRec = this.fallbackMetaOnStreamError;
+        this.fallbackMetaOnStreamError = null;
+        void this.tryAutoRecoverViaYouTube(metaRec, seqAtErr, el);
+        return;
+      }
+
       if (el.src.startsWith('blob:') && this.localRecoverySeq !== seqAtErr && this.onLocalRecoveryNeeded) {
         this.localRecoverySeq = seqAtErr;
         const failedSrc = el.src;
@@ -1965,11 +2022,7 @@ class MelodicAudioEngine {
       }
       this.onPlayStateChange?.(false);
       this.syncPositionAndNative(true);
-      if (el.src.startsWith('blob:')) {
-        this.onError?.('Archivo local expirado; usa Recuperar en Biblioteca');
-      } else {
-        this.onError?.('Audio stream could not be loaded');
-      }
+      this.onError?.(formatMediaElementError(el, el.src.startsWith('blob:')));
     });
   }
 
@@ -2248,19 +2301,32 @@ class MelodicAudioEngine {
   }
 
   private playOnPlainAudio(src: string, seekTime = 0, keepPrimaryUntilPlaying = false) {
+    const cleanSrc = src.trim();
+    const seqAtStart = this.activeLoadSeq;
     this.stopYtIframe();
     this.usingPlainAudio = true;
-    this.lastDirectSrc = src;
+    const isAlreadyProxied = isProxiedStreamUrl(cleanSrc);
+    const isRemoteHttp =
+      /^https?:\/\//i.test(cleanSrc) &&
+      !isLoopbackHttpUrl(cleanSrc) &&
+      !isAlreadyProxied;
+    const routeThroughProxyNow = isRemoteHttp && isMixedContentHttpUrl(cleanSrc);
+    const effectiveSrc = routeThroughProxyNow
+      ? resolveBackendUrl(`/api/audio-proxy?url=${encodeURIComponent(cleanSrc)}`)
+      : cleanSrc;
+    this.lastDirectSrc = routeThroughProxyNow ? cleanSrc : effectiveSrc;
     if (!keepPrimaryUntilPlaying) {
       this.audio.pause();
     }
     this.plainAudio.removeAttribute('crossorigin');
-    const isRemoteHttp = /^https?:\/\//i.test(src) && !src.startsWith('http://127.0.0.1:') && !src.includes('/api/audio-proxy');
-    this.plainProxyFallbackUrl = isRemoteHttp ? resolveBackendUrl(`/api/audio-proxy?url=${encodeURIComponent(src)}`) : null;
+    this.plainProxyFallbackUrl =
+      isRemoteHttp && !routeThroughProxyNow
+        ? resolveBackendUrl(`/api/audio-proxy?url=${encodeURIComponent(cleanSrc)}`)
+        : null;
     const normGain = safeGetStorage('melodic_norm') === '1' ? 0.78 : 1.0;
     const duckGain = this.focusDucked ? 0.35 : 1.0;
     this.plainAudio.volume = this.volume * normGain * duckGain;
-    this.plainAudio.src = src;
+    this.plainAudio.src = effectiveSrc;
     this.applyPlaybackRateToElement(this.plainAudio);
     this.plainAudio.load();
     if (seekTime > 0) {
@@ -2285,6 +2351,7 @@ class MelodicAudioEngine {
         }
       })
       .catch((err: unknown) => {
+        if (seqAtStart !== this.activeLoadSeq) return;
         const name = (err as { name?: string })?.name || '';
         if (name === 'AbortError') return;
         if (keepPrimaryUntilPlaying && !this.audio.paused) {
@@ -2318,10 +2385,59 @@ class MelodicAudioEngine {
           void this.playViaYtIframe(ytId, this.activeLoadSeq, ytMeta || undefined);
           return;
         }
+        if (
+          !effectiveSrc.startsWith('blob:') &&
+          this.fallbackMetaOnStreamError &&
+          this.streamAutoRecoverSeq !== seqAtStart &&
+          (this.fallbackMetaOnStreamError.title || this.fallbackMetaOnStreamError.artist)
+        ) {
+          this.streamAutoRecoverSeq = seqAtStart;
+          const metaRec = this.fallbackMetaOnStreamError;
+          this.fallbackMetaOnStreamError = null;
+          void this.tryAutoRecoverViaYouTube(metaRec, seqAtStart, this.plainAudio);
+          return;
+        }
         this.isLoadingNewTrack = false;
         this.isPlaying = false;
         this.onPlayStateChange?.(false);
+        this.onError?.(formatMediaElementError(this.plainAudio, effectiveSrc.startsWith('blob:')));
       });
+  }
+
+  private async tryAutoRecoverViaYouTube(
+    meta: { title?: string; artist?: string; duration?: number },
+    seq: number,
+    failedEl: HTMLAudioElement
+  ) {
+    try {
+      const q = `${meta.title || ''} ${meta.artist || ''}`.trim();
+      if (q) {
+        const searchData = await safeApiFetchJson<{
+          tracks?: Array<{ youtubeId?: string | null; title?: string; artist?: string; duration?: number }>;
+        }>(`/api/search?q=${encodeURIComponent(q)}&platform=youtube`, { timeoutMs: 6500 });
+        if (seq !== this.activeLoadSeq) return;
+        const match = (searchData?.tracks || []).find((t) => Boolean(t?.youtubeId));
+        if (match?.youtubeId) {
+          await this.playViaYtIframe(match.youtubeId, seq, {
+            title: meta.title || match.title,
+            artist: meta.artist || match.artist,
+            duration: meta.duration || match.duration,
+          });
+          return;
+        }
+      }
+    } catch {
+      // Fall through to showing real error below
+    }
+    if (seq !== this.activeLoadSeq) return;
+    this.isLoadingNewTrack = false;
+    this.isPlaying = false;
+    if (!this.userInitiatedPause) {
+      this.wasInterrupted = true;
+    }
+    this.onPlayStateChange?.(false);
+    this.syncPositionAndNative(true);
+    this.onError?.(formatMediaElementError(failedEl, failedEl.src.startsWith('blob:')));
   }
 
   private probeRemoteCodec(url: string, seq: number) {
@@ -2433,21 +2549,25 @@ class MelodicAudioEngine {
     explicitMime?: string,
     seq = this.activeLoadSeq
   ) {
+    const cleanSrc = src.trim();
     this.stopYtIframe();
     this.unlockAudioContext();
     this.remoteContentLength = 0;
-    this.lastDirectSrc = src;
+    this.lastDirectSrc = cleanSrc;
 
-    const initialCodec = explicitCodec || codecFromMimeOrUrl(explicitMime, src);
+    const initialCodec = explicitCodec || codecFromMimeOrUrl(explicitMime, cleanSrc);
     this.setCodec(initialCodec);
 
-    const isLoopbackUrl = src.startsWith('http://127.0.0.1:');
+    const isLoopbackUrl = isLoopbackHttpUrl(cleanSrc);
+    const isAlreadyProxied = isProxiedStreamUrl(cleanSrc);
+    const isMixedContent = isMixedContentHttpUrl(cleanSrc);
     const isLocalOrSameOrigin =
-      src.startsWith('blob:') ||
-      src.startsWith('data:') ||
-      src.startsWith('/') ||
+      cleanSrc.startsWith('blob:') ||
+      cleanSrc.startsWith('data:') ||
+      cleanSrc.startsWith('/') ||
       isLoopbackUrl ||
-      (typeof window !== 'undefined' && src.startsWith(window.location.origin));
+      isAlreadyProxied ||
+      (typeof window !== 'undefined' && cleanSrc.startsWith(window.location.origin));
 
     const normGain = safeGetStorage('melodic_norm') === '1' ? 0.78 : 1.0;
     const duckGain = this.focusDucked ? 0.35 : 1.0;
@@ -2459,14 +2579,14 @@ class MelodicAudioEngine {
     if (
       isAndroidApkRuntime() &&
       inBackground &&
-      (this.currentMediaStoreId || /^https?:\/\//i.test(src))
+      (this.currentMediaStoreId || /^https?:\/\//i.test(cleanSrc))
     ) {
       this.isLoadingNewTrack = false;
       this.isPlaying = true;
       this.onPlayStateChange?.(true);
       this.handoffToNativeBackground(
         {
-          url: /^https?:\/\//i.test(src) ? src : '',
+          url: /^https?:\/\//i.test(cleanSrc) ? cleanSrc : '',
           mediaStoreId: this.currentMediaStoreId || undefined,
         },
         0
@@ -2479,7 +2599,7 @@ class MelodicAudioEngine {
       this.webAudioFailed ||
       (inBackground && this.isMobileWebBrowser())
     ) {
-      this.playOnPlainAudio(src);
+      this.playOnPlainAudio(cleanSrc);
       return;
     }
 
@@ -2493,12 +2613,12 @@ class MelodicAudioEngine {
       ]);
       if (seq !== this.activeLoadSeq) return;
       if ((ctx.state as string) !== 'running') {
-        this.playOnPlainAudio(src);
+        this.playOnPlainAudio(cleanSrc);
         return;
       }
     }
 
-    const canDirectCors = !isLocalOrSameOrigin && supportsDirectBrowserCors(src);
+    const canDirectCors = !isLocalOrSameOrigin && !isMixedContent && supportsDirectBrowserCors(cleanSrc);
 
     this.usingPlainAudio = false;
     this.plainProxyFallbackUrl = null;
@@ -2506,19 +2626,21 @@ class MelodicAudioEngine {
     this.audio.volume = this.volume * normGain * duckGain;
 
     if (isLocalOrSameOrigin) {
-      this.fallbackDirectUrl = src;
-      this.audio.crossOrigin = isLoopbackUrl ? 'anonymous' : null;
-      this.audio.src = src;
+      this.fallbackDirectUrl = cleanSrc;
+      this.audio.crossOrigin = isLoopbackUrl || isAlreadyProxied ? 'anonymous' : null;
+      this.audio.src = cleanSrc;
     } else if (canDirectCors) {
-      this.fallbackDirectUrl = src;
+      this.fallbackDirectUrl = cleanSrc;
       this.audio.crossOrigin = 'anonymous';
-      this.audio.src = src;
-      this.probeRemoteCodec(src, seq);
+      this.audio.src = cleanSrc;
+      this.probeRemoteCodec(cleanSrc, seq);
     } else {
-      this.fallbackDirectUrl = src;
+      const proxyUrl = resolveBackendUrl(`/api/audio-proxy?url=${encodeURIComponent(cleanSrc)}`);
+      // Avoid retrying raw mixed-content http:// URLs on HTTPS pages; retry proxy without CORS instead
+      this.fallbackDirectUrl = isMixedContent ? proxyUrl : cleanSrc;
       this.audio.crossOrigin = 'anonymous';
-      this.audio.src = resolveBackendUrl(`/api/audio-proxy?url=${encodeURIComponent(src)}`);
-      this.probeRemoteCodec(src, seq);
+      this.audio.src = proxyUrl;
+      this.probeRemoteCodec(cleanSrc, seq);
     }
 
     this.audio.load();
@@ -2548,9 +2670,22 @@ class MelodicAudioEngine {
         void this.playViaYtIframe(ytId, seq, ytMeta || undefined);
         return;
       }
+      if (
+        !cleanSrc.startsWith('blob:') &&
+        this.fallbackMetaOnStreamError &&
+        this.streamAutoRecoverSeq !== seq &&
+        (this.fallbackMetaOnStreamError.title || this.fallbackMetaOnStreamError.artist)
+      ) {
+        this.streamAutoRecoverSeq = seq;
+        const metaRec = this.fallbackMetaOnStreamError;
+        this.fallbackMetaOnStreamError = null;
+        void this.tryAutoRecoverViaYouTube(metaRec, seq, this.audio);
+        return;
+      }
       this.isLoadingNewTrack = false;
       this.isPlaying = false;
       this.onPlayStateChange?.(false);
+      this.onError?.(formatMediaElementError(this.audio, cleanSrc.startsWith('blob:')));
     });
   }
 
@@ -2588,6 +2723,14 @@ class MelodicAudioEngine {
     this.bgYtLastRescueAt = 0;
     this.fallbackYtIdOnStreamError = null;
     this.fallbackYtMetaOnStreamError = null;
+    const isLiveRadioMeta =
+      Boolean(meta?.id && meta.id.startsWith('radio_')) ||
+      /\blive\b/i.test(meta?.codec || '') ||
+      /\.(pls|m3u8?)(\?|$)/i.test(srcOrId);
+    this.fallbackMetaOnStreamError =
+      !isLiveRadioMeta && (meta?.title || meta?.artist)
+        ? { title: meta.title, artist: meta.artist, duration: meta.duration }
+        : null;
     this.fallbackDirectUrl = null;
     this.plainProxyFallbackUrl = null;
     this.stopYtIframe();
@@ -2610,12 +2753,12 @@ class MelodicAudioEngine {
       this.applyMediaMetadata();
     }
 
-    let targetSrc = srcOrId;
+    let targetSrc = srcOrId.trim();
 
     // Resolve persistent local URIs (localdb://, offline://, fshandle://, mediastore://)
     const persistentCandidate = isPersistentLocalUri(targetSrc)
       ? targetSrc
-      : (targetSrc.startsWith('blob:') || targetSrc.startsWith('http://127.0.0.1:')) &&
+      : (targetSrc.startsWith('blob:') || isLoopbackHttpUrl(targetSrc)) &&
         isPersistentLocalUri(meta?.storageUri)
       ? meta!.storageUri!
       : null;
@@ -2741,6 +2884,36 @@ class MelodicAudioEngine {
       // Tier 3: Built-in YouTube IFrame Player (uses user's browser IP — handles live 24/7 radio & full YT catalog)
       await this.playViaYtIframe(ytId, seq, ytMeta);
       return;
+    }
+
+    // Resolve .pls / .m3u radio playlist wrappers to their first playable HTTP stream URL
+    if (/^https?:\/\//i.test(targetSrc) && /\.(pls|m3u)(\?|$)/i.test(targetSrc)) {
+      const playlistText =
+        (
+          await safeApiFetchJson<{ text?: string }>('/api/fetch-text', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ url: targetSrc }),
+            timeoutMs: 3500,
+          })
+        )?.text || '';
+      if (seq !== this.activeLoadSeq) return;
+      const resolvedFromText = extractPlayableStreamFromPlaylistText(playlistText);
+      if (resolvedFromText) {
+        targetSrc = resolvedFromText;
+      } else if (!isMixedContentHttpUrl(targetSrc)) {
+        try {
+          const directRes = await fetch(targetSrc);
+          if (directRes.ok) {
+            const rawText = await directRes.text();
+            const directStream = extractPlayableStreamFromPlaylistText(rawText);
+            if (directStream) targetSrc = directStream;
+          }
+        } catch {
+          // Proceed with original URL if playlist fetch is unavailable
+        }
+        if (seq !== this.activeLoadSeq) return;
+      }
     }
 
     await this.playDirectAudioUrl(targetSrc, meta?.codec, meta?.mime, seq);

@@ -60,7 +60,14 @@ import { PlaylistSongAdderModal } from './PlaylistSongAdderModal';
 import { formatTime } from '../lib/importers';
 import { triggerBrowserDownload } from '../lib/folderStorage';
 import { isAndroidApkRuntime } from '../lib/androidBridge';
-import { createCalmTapHandler } from '../lib/touchGuard';
+import { createTapAndLongPressHandlers } from '../lib/touchGuard';
+import { RenameItemModal } from './RenameItemModal';
+import {
+  LIBRARY_LABELS_EVENT,
+  readLibraryLabels,
+  saveLibraryLabel,
+  summarizeCollectionCharacteristics,
+} from '../lib/libraryLabels';
 import { resolveLanguage, translate } from '../i18n';
 import type {
   ImportedArtist,
@@ -126,6 +133,7 @@ interface LibraryViewProps {
   onRestoreAllHiddenAlbums?: () => void;
   onDeleteAlbums?: (albumNames: string[], tracks: Track[]) => void;
   onDeletePlaylists?: (playlistIds: string[]) => void;
+  onRenamePlaylist?: (playlistId: string, name: string) => void;
   duplicateSummary?: DuplicateScanResult;
   onCleanDuplicates?: () => void;
   ytmConnected?: boolean;
@@ -209,6 +217,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
   onRestoreAllHiddenAlbums,
   onDeleteAlbums,
   onDeletePlaylists,
+  onRenamePlaylist,
   duplicateSummary,
   onCleanDuplicates,
   ytmConnected = false,
@@ -224,7 +233,6 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
   const [selectedSongIds, setSelectedSongIds] = useState<Set<string>>(() => new Set());
   const [confirmDeleteSongs, setConfirmDeleteSongs] = useState(false);
   const [confirmCleanDuplicates, setConfirmCleanDuplicates] = useState(false);
-  const [confirmDeleteFolderId, setConfirmDeleteFolderId] = useState<string | null>(null);
   const [confirmClearSubs, setConfirmClearSubs] = useState(false);
   const [confirmDeleteAlbums, setConfirmDeleteAlbums] = useState<{
     names: string[];
@@ -249,23 +257,31 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
     cover?: string;
     target: CollectionDetailTarget;
     importedArtistId?: string;
+    registeredFolder?: RegisteredFolder;
+    removeTracksOnConfirm?: boolean;
+  } | null>(null);
+  const [confirmMenuDeleteFolder, setConfirmMenuDeleteFolder] = useState(false);
+  const [hubCardMenu, setHubCardMenu] = useState<{
+    id: string;
+    cardKey: string;
+    originalLabel: string;
+    displayLabel: string;
+    onClick: () => void;
   } | null>(null);
   const [videosOnly, setVideosOnly] = useState(false);
-  const [cardLabels, setCardLabels] = useState<Record<string, string>>(() => {
-    try {
-      const raw = localStorage.getItem('melodic_library_card_labels_v1');
-      if (!raw) return {};
-      const parsed = JSON.parse(raw);
-      return parsed && typeof parsed === 'object' ? (parsed as Record<string, string>) : {};
-    } catch {
-      return {};
-    }
-  });
+  const [cardLabels, setCardLabels] = useState<Record<string, string>>(() => readLibraryLabels());
   const [renameTarget, setRenameTarget] = useState<{
     key: string;
     originalLabel: string;
+    kind: 'playlist' | 'album' | 'folder' | 'card';
+    playlistId?: string;
   } | null>(null);
-  const [renameDraft, setRenameDraft] = useState('');
+
+  useEffect(() => {
+    const syncLabels = () => setCardLabels(readLibraryLabels());
+    window.addEventListener(LIBRARY_LABELS_EVENT, syncLabels);
+    return () => window.removeEventListener(LIBRARY_LABELS_EVENT, syncLabels);
+  }, []);
 
   const isVideoTrack = (t: Track): boolean =>
     Boolean(
@@ -279,33 +295,50 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
     return custom && custom.trim() ? custom.trim() : fallback;
   };
 
-  const openRenameDialog = (key: string, originalLabel: string) => {
-    setRenameDraft(getCardLabel(key, originalLabel));
-    setRenameTarget({ key, originalLabel });
+  const openRenameDialog = (
+    key: string,
+    originalLabel: string,
+    kind: 'playlist' | 'album' | 'folder' | 'card' = 'card',
+    playlistId?: string
+  ) => {
+    setRenameTarget({ key, originalLabel, kind, playlistId });
   };
 
-  const saveCardLabel = (key: string, nextValue: string) => {
+  const saveCardLabel = (
+    key: string,
+    nextValue: string,
+    kind: 'playlist' | 'album' | 'folder' | 'card' = 'card',
+    playlistId?: string
+  ) => {
     const trimmed = nextValue.trim();
-    setCardLabels((prev) => {
-      const next = { ...prev };
-      if (!trimmed) {
-        delete next[key];
-      } else {
-        next[key] = trimmed;
-      }
-      try {
-        localStorage.setItem('melodic_library_card_labels_v1', JSON.stringify(next));
-      } catch {
-        // Ignore storage quota errors
-      }
-      return next;
-    });
+    if (kind === 'playlist' && playlistId && onRenamePlaylist && trimmed) {
+      onRenamePlaylist(playlistId, trimmed);
+      setCardLabels(saveLibraryLabel(key, ''));
+      setRenameTarget(null);
+      onToast(es ? `Playlist renombrada a "${trimmed}"` : `Playlist renamed to "${trimmed}"`);
+      return;
+    }
+    setCardLabels(saveLibraryLabel(key, trimmed));
     setRenameTarget(null);
+    const kindWord =
+      kind === 'folder'
+        ? es
+          ? 'Carpeta'
+          : 'Folder'
+        : kind === 'album'
+        ? es
+          ? 'Álbum'
+          : 'Album'
+        : kind === 'playlist'
+        ? 'Playlist'
+        : es
+        ? 'Acceso'
+        : 'Shortcut';
     onToast(
       trimmed
         ? es
-          ? `Tarjeta renombrada a "${trimmed}"`
-          : `Card renamed to "${trimmed}"`
+          ? `${kindWord} renombrado a "${trimmed}"`
+          : `${kindWord} renamed to "${trimmed}"`
         : es
         ? 'Nombre original restaurado'
         : 'Original name restored'
@@ -490,7 +523,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
     setSongSelectMode(false);
     setSelectedSongIds(new Set());
     setConfirmDeleteSongs(false);
-    setConfirmDeleteFolderId(null);
+    setConfirmMenuDeleteFolder(false);
     setConfirmClearSubs(false);
     setCollectionSelectMode(false);
     setSelectedCollectionKeys(new Set());
@@ -669,7 +702,9 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                 key={`${track.id}_${idx}`}
                 role="button"
                 tabIndex={0}
-                {...createCalmTapHandler(onRowTap)}
+                {...createTapAndLongPressHandlers(onRowTap, () => {
+                  if (!songSelectMode) onOpenContext(track);
+                })}
                 className={`flex items-center gap-3 py-2.5 px-2 -mx-2 rounded-2xl cursor-pointer transition-colors hover:bg-white/[0.04] select-none touch-pan-y ${
                   songSelectMode && checked ? 'bg-rose-500/10' : active ? 'bg-white/[0.06]' : ''
                 }`}
@@ -750,18 +785,9 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
           className="touch-pan-y"
         >
           {remaining > 0 && (
-            <button
-              type="button"
-              onClick={() => setVisibleSongsCount((c) => c + 80)}
-              className="w-full min-h-[44px] px-4 rounded-2xl bg-zinc-900/90 hover:bg-zinc-800 border border-white/10 text-xs font-semibold text-zinc-200 inline-flex items-center justify-center gap-2"
-            >
-              <ArrowUp className="w-3.5 h-3.5" style={{ color: accentColor }} />
-              <span>
-                {es
-                  ? `Desliza arriba con un dedo o pulsa para cargar más (${remaining} restantes)`
-                  : `Swipe up with one finger or tap to load more (${remaining} remaining)`}
-              </span>
-            </button>
+            <div className="h-7 flex items-center justify-center" aria-hidden="true">
+              <span className="w-1.5 h-1.5 rounded-full bg-white/30 animate-pulse" />
+            </div>
           )}
         </div>
       </div>
@@ -910,8 +936,16 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                 </span>
                 <button
                   type="button"
-                  onClick={item.onClick}
-                  className="mix-neon-inner flex items-center gap-3.5 px-4 py-3.5 pr-9 text-left w-full h-full"
+                  {...createTapAndLongPressHandlers(item.onClick, () =>
+                    setHubCardMenu({
+                      id: item.id,
+                      cardKey,
+                      originalLabel: item.label,
+                      displayLabel,
+                      onClick: item.onClick,
+                    })
+                  )}
+                  className="mix-neon-inner flex items-center gap-3.5 px-4 py-3.5 pr-9 text-left w-full h-full select-none"
                 >
                   {item.icon}
                   <span className="text-[14px] font-medium text-white leading-snug line-clamp-2 min-w-0">
@@ -922,13 +956,19 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                   type="button"
                   onClick={(e) => {
                     e.stopPropagation();
-                    openRenameDialog(cardKey, item.label);
+                    setHubCardMenu({
+                      id: item.id,
+                      cardKey,
+                      originalLabel: item.label,
+                      displayLabel,
+                      onClick: item.onClick,
+                    });
                   }}
-                  className="absolute top-1.5 right-1.5 z-[4] w-7 h-7 rounded-full bg-black/35 hover:bg-black/65 flex items-center justify-center opacity-70 sm:opacity-0 sm:group-hover:opacity-100 focus:opacity-100 transition-opacity"
-                  aria-label={es ? `Renombrar ${displayLabel}` : `Rename ${displayLabel}`}
-                  title={es ? 'Cambiar nombre de tarjeta' : 'Rename card'}
+                  className="absolute top-1.5 right-1.5 z-[4] w-7 h-7 rounded-full bg-black/35 hover:bg-black/65 flex items-center justify-center opacity-75 sm:opacity-0 sm:group-hover:opacity-100 focus:opacity-100 transition-opacity"
+                  aria-label={es ? `Más opciones de ${displayLabel}` : `More options for ${displayLabel}`}
+                  title={es ? 'Más opciones' : 'More options'}
                 >
-                  <Pencil className="w-3.5 h-3.5 mix-neon-icon" strokeWidth={2} />
+                  <MoreVertical className="w-3.5 h-3.5 mix-neon-icon" strokeWidth={2} />
                 </button>
               </div>
             );
@@ -1540,57 +1580,53 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
         </div>
       )}
 
-      {/* Albums computer import & catalog picker bar */}
+      {/* Albums quick actions — clean capsules only */}
       {subtab === 'albums' && (
-        <div className="rounded-2xl bg-[#121215]/75 backdrop-blur-md border border-white/[0.08] p-3.5 flex flex-wrap items-center justify-between gap-2.5">
-          <p className="text-xs text-zinc-300 min-w-0">
-            {es
-              ? 'Añade música de tu ordenador o elige canciones de la página para álbumes y plugins.'
-              : 'Add music from your computer or pick songs from the page for albums and plugins.'}
-          </p>
-          <div className="flex flex-wrap items-center gap-2">
+        <div
+          className="flex items-center gap-2 overflow-x-auto no-scrollbar pb-0.5"
+          style={{ touchAction: 'pan-x pan-y', WebkitOverflowScrolling: 'touch' }}
+        >
+          <button
+            type="button"
+            onClick={onTriggerAudioFolderImport}
+            className="mix-neon-chip min-h-[36px] px-3.5 rounded-full text-xs font-semibold inline-flex items-center gap-1.5 shrink-0 whitespace-nowrap"
+          >
+            <Folder className="w-3.5 h-3.5" />
+            <span>{es ? 'Carpeta ordenador' : 'PC folder'}</span>
+          </button>
+          {onTriggerAudioFilesImport && (
             <button
               type="button"
-              onClick={onTriggerAudioFolderImport}
-              className="mix-neon-chip min-h-[36px] px-3 rounded-full text-xs font-semibold inline-flex items-center gap-1.5"
+              onClick={onTriggerAudioFilesImport}
+              className="mix-neon-chip min-h-[36px] px-3.5 rounded-full text-xs font-semibold inline-flex items-center gap-1.5 shrink-0 whitespace-nowrap"
             >
-              <Folder className="w-3.5 h-3.5 mix-neon-icon" />
-              <span>{es ? 'Carpeta ordenador' : 'PC folder'}</span>
+              <FileAudio className="w-3.5 h-3.5" />
+              <span>{es ? 'Elegir archivos' : 'Pick files'}</span>
             </button>
-            {onTriggerAudioFilesImport && (
-              <button
-                type="button"
-                onClick={onTriggerAudioFilesImport}
-                className="mix-neon-chip min-h-[36px] px-3 rounded-full text-xs font-semibold inline-flex items-center gap-1.5"
-              >
-                <FileAudio className="w-3.5 h-3.5 mix-neon-icon" />
-                <span>{es ? 'Elegir archivos' : 'Pick files'}</span>
-              </button>
-            )}
-            <button
-              type="button"
-              onClick={() => {
-                if (onAddTrackToPlaylist) {
-                  setAdderPlaylistId(playlists[0]?.id || null);
-                  setAdderModalOpen(true);
-                } else {
-                  onGoSearch();
-                }
-              }}
-              className="mix-neon-chip min-h-[36px] px-3 rounded-full text-xs font-semibold inline-flex items-center gap-1.5"
-            >
-              <Music2 className="w-3.5 h-3.5 mix-neon-icon" />
-              <span>{es ? 'Elegir música de la página' : 'Pick page music'}</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => setVideosOnly((v) => !v)}
-              className={`${videosOnly ? 'mix-neon-chip-active' : 'mix-neon-chip'} min-h-[36px] px-3 rounded-full text-xs font-semibold inline-flex items-center gap-1.5`}
-            >
-              <Video className="w-3.5 h-3.5 mix-neon-icon" />
-              <span>{es ? `Vídeos (${videoSongsCount})` : `Videos (${videoSongsCount})`}</span>
-            </button>
-          </div>
+          )}
+          <button
+            type="button"
+            onClick={() => {
+              if (onAddTrackToPlaylist) {
+                setAdderPlaylistId(playlists[0]?.id || null);
+                setAdderModalOpen(true);
+              } else {
+                onGoSearch();
+              }
+            }}
+            className="mix-neon-chip min-h-[36px] px-3.5 rounded-full text-xs font-semibold inline-flex items-center gap-1.5 shrink-0 whitespace-nowrap"
+          >
+            <Music2 className="w-3.5 h-3.5" />
+            <span>{es ? 'Elegir música' : 'Pick music'}</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setVideosOnly((v) => !v)}
+            className={`${videosOnly ? 'mix-neon-chip-active' : 'mix-neon-chip'} min-h-[36px] px-3.5 rounded-full text-xs font-semibold inline-flex items-center gap-1.5 shrink-0 whitespace-nowrap`}
+          >
+            <Video className="w-3.5 h-3.5" />
+            <span>{es ? `Vídeos (${videoSongsCount})` : `Videos (${videoSongsCount})`}</span>
+          </button>
         </div>
       )}
 
@@ -1762,18 +1798,37 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                     (t.relativePath || '').toLowerCase().startsWith(`${rf.name.toLowerCase()}/`)
                 );
                 const countDisplay = matchedTracks.length || rf.trackCount || 0;
+                const rfDisplayName = getCardLabel(`rf_${rf.id}`, rf.name);
+                const openRfMenu = () => {
+                  setConfirmMenuDeleteFolder(false);
+                  setCollectionMenu({
+                    title: rfDisplayName,
+                    originalTitle: rf.name,
+                    cardKey: `rf_${rf.id}`,
+                    subtitle: `${rf.source} · ${countDisplay} ${translate(lang, 'tracks')}`,
+                    tracks: matchedTracks,
+                    cover: matchedTracks[0]?.cover,
+                    target: {
+                      kind: 'folder',
+                      title: rfDisplayName,
+                      subtitle: rf.source,
+                      tracks: matchedTracks,
+                    },
+                    registeredFolder: rf,
+                  });
+                };
                 return (
                   <div
                     key={rf.id}
                     role="button"
                     tabIndex={0}
-                    {...createCalmTapHandler(() => {
+                    {...createTapAndLongPressHandlers(() => {
                       if (rf.needsPermission && onReauthorizeFolder) {
                         onReauthorizeFolder(rf.id);
                       } else if (matchedTracks.length) {
                         onOpenCollection({
                           kind: 'folder',
-                          title: rf.name,
+                          title: rfDisplayName,
                           subtitle: rf.source,
                           tracks: matchedTracks,
                         });
@@ -1782,7 +1837,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                       } else {
                         onToast(es ? 'Carpeta sin pistas cargadas en esta sesión' : 'No loaded tracks in this folder');
                       }
-                    })}
+                    }, openRfMenu)}
                     className="rounded-2xl bg-zinc-900/75 hover:bg-zinc-900 border border-white/10 px-4 py-3.5 flex items-center justify-between gap-3 cursor-pointer transition-colors select-none touch-pan-y"
                   >
                     <div className="flex items-center gap-3.5 min-w-0">
@@ -1792,15 +1847,13 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                       <div className="min-w-0">
                         <div className="flex items-center gap-2 min-w-0">
                           <p className="text-sm font-semibold text-white truncate">
-                            {getCardLabel(`rf_${rf.id}`, rf.name)}
+                            {rfDisplayName}
                           </p>
                           <span className="px-1.5 py-0.5 rounded bg-white/10 text-[10px] font-medium text-zinc-300 shrink-0">
                             {rf.mode === 'handle'
                               ? es
                                 ? 'Carpeta'
                                 : 'Folder'
-                              : es
-                              ? 'Local'
                               : 'Local'}
                           </span>
                         </div>
@@ -1810,35 +1863,6 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                       </div>
                     </div>
                     <div className="flex items-center gap-1.5 shrink-0">
-                      <button
-                        type="button"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          openRenameDialog(`rf_${rf.id}`, rf.name);
-                        }}
-                        className="w-8 h-8 rounded-full bg-white/[0.06] hover:bg-white/[0.14] text-zinc-200 flex items-center justify-center"
-                        aria-label={es ? `Renombrar ${rf.name}` : `Rename ${rf.name}`}
-                        title={es ? 'Cambiar nombre' : 'Rename'}
-                      >
-                        <Pencil className="w-3.5 h-3.5 mix-neon-icon" />
-                      </button>
-                      {matchedTracks.length > 0 && (
-                        <button
-                          type="button"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            handleCreatePlaylistFromTracks(
-                              getCardLabel(`rf_${rf.id}`, rf.name),
-                              matchedTracks
-                            );
-                          }}
-                          className="w-8 h-8 rounded-full bg-white/[0.06] hover:bg-white/[0.14] text-zinc-200 flex items-center justify-center"
-                          aria-label={es ? `Crear playlist de ${rf.name}` : `Create playlist from ${rf.name}`}
-                          title={es ? 'Crear playlist de esta carpeta' : 'Create playlist from folder'}
-                        >
-                          <ListPlus className="w-3.5 h-3.5 mix-neon-icon" />
-                        </button>
-                      )}
                       {rf.needsPermission && onReauthorizeFolder && (
                         <button
                           type="button"
@@ -1851,42 +1875,18 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                           {es ? 'Re-autorizar' : 'Re-grant'}
                         </button>
                       )}
-                      {confirmDeleteFolderId === rf.id ? (
-                        <div className="flex items-center gap-1" onClick={(e) => e.stopPropagation()}>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              if (matchedTracks.length) onRemoveLocalTracks(matchedTracks);
-                              onRemoveRegisteredFolder(rf.id);
-                              setConfirmDeleteFolderId(null);
-                            }}
-                            className="min-h-[30px] px-2.5 rounded-full bg-rose-500 text-[11px] font-bold text-white"
-                          >
-                            {es ? `Eliminar (${matchedTracks.length})` : `Delete (${matchedTracks.length})`}
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => setConfirmDeleteFolderId(null)}
-                            className="min-w-[30px] min-h-[30px] rounded-full bg-white/10 text-zinc-300 flex items-center justify-center"
-                            aria-label="Cancel"
-                          >
-                            <X className="w-3.5 h-3.5" />
-                          </button>
-                        </div>
-                      ) : (
-                        <button
-                          type="button"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            setConfirmDeleteFolderId(rf.id);
-                          }}
-                          className="w-9 h-9 rounded-full bg-rose-500/15 hover:bg-rose-500/25 flex items-center justify-center text-rose-400"
-                          aria-label={es ? `Eliminar carpeta ${rf.name}` : `Delete folder ${rf.name}`}
-                          title={es ? 'Eliminar carpeta y sus canciones' : 'Delete folder and its songs'}
-                        >
-                          <Trash2 className="w-4 h-4" />
-                        </button>
-                      )}
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          openRfMenu();
+                        }}
+                        className="w-9 h-9 rounded-full hover:bg-white/10 text-zinc-300 hover:text-white flex items-center justify-center"
+                        aria-label={es ? `Más opciones de ${rfDisplayName}` : `More options for ${rfDisplayName}`}
+                        title={es ? 'Más opciones' : 'More options'}
+                      >
+                        <MoreVertical className="w-4 h-4" />
+                      </button>
                       <ChevronRight className="w-4 h-4 text-zinc-500" />
                     </div>
                   </div>
@@ -1896,13 +1896,28 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
               {registeredFolders.length === 0 &&
                 sortedFolders.map(([folderName, list]) => {
                   const key = `exp_${folderName}`;
+                  const displayName = getCardLabel(`fld_${folderName}`, folderName);
+                  const openExpMenu = () => {
+                    setConfirmMenuDeleteFolder(false);
+                    setCollectionMenu({
+                      title: displayName,
+                      originalTitle: folderName,
+                      cardKey: `fld_${folderName}`,
+                      subtitle: `${list.length} ${translate(lang, 'tracks')}`,
+                      tracks: list,
+                      cover: list[0]?.cover,
+                      target: { kind: 'folder', title: displayName, tracks: list },
+                      removeTracksOnConfirm: true,
+                    });
+                  };
                   return (
                     <div
                       key={key}
                       role="button"
                       tabIndex={0}
-                      {...createCalmTapHandler(() =>
-                        onOpenCollection({ kind: 'folder', title: folderName, tracks: list })
+                      {...createTapAndLongPressHandlers(
+                        () => onOpenCollection({ kind: 'folder', title: displayName, tracks: list }),
+                        openExpMenu
                       )}
                       className="rounded-2xl bg-zinc-900/75 hover:bg-zinc-900 border border-white/10 px-4 py-3.5 flex items-center justify-between gap-3 cursor-pointer transition-colors select-none touch-pan-y"
                     >
@@ -1911,47 +1926,24 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                           <Folder className="w-5 h-5 text-white fill-white/80" />
                         </div>
                         <div className="min-w-0">
-                          <p className="text-sm font-semibold text-white truncate">{folderName}</p>
+                          <p className="text-sm font-semibold text-white truncate">{displayName}</p>
                           <p className="text-xs text-zinc-400 truncate">
                             {list.length} {translate(lang, 'tracks')}
                           </p>
                         </div>
                       </div>
                       <div className="flex items-center gap-1.5 shrink-0">
-                        {confirmDeleteFolderId === key ? (
-                          <div className="flex items-center gap-1" onClick={(e) => e.stopPropagation()}>
-                            <button
-                              type="button"
-                              onClick={() => {
-                                onRemoveLocalTracks(list);
-                                setConfirmDeleteFolderId(null);
-                              }}
-                              className="min-h-[30px] px-2.5 rounded-full bg-rose-500 text-[11px] font-bold text-white"
-                            >
-                              {es ? `Eliminar (${list.length})` : `Delete (${list.length})`}
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => setConfirmDeleteFolderId(null)}
-                              className="min-w-[30px] min-h-[30px] rounded-full bg-white/10 text-zinc-300 flex items-center justify-center"
-                              aria-label="Cancel"
-                            >
-                              <X className="w-3.5 h-3.5" />
-                            </button>
-                          </div>
-                        ) : (
-                          <button
-                            type="button"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              setConfirmDeleteFolderId(key);
-                            }}
-                            className="w-9 h-9 rounded-full bg-rose-500/15 hover:bg-rose-500/25 flex items-center justify-center text-rose-400"
-                            aria-label={es ? `Eliminar carpeta ${folderName}` : `Delete folder ${folderName}`}
-                          >
-                            <Trash2 className="w-4 h-4" />
-                          </button>
-                        )}
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            openExpMenu();
+                          }}
+                          className="w-9 h-9 rounded-full hover:bg-white/10 text-zinc-300 hover:text-white flex items-center justify-center"
+                          aria-label={es ? `Más opciones de ${displayName}` : `More options for ${displayName}`}
+                        >
+                          <MoreVertical className="w-4 h-4" />
+                        </button>
                         <ChevronRight className="w-4 h-4 text-zinc-500 shrink-0" />
                       </div>
                     </div>
@@ -2132,7 +2124,10 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                     key={`${sub.kind}_${sub.id}`}
                     role="button"
                     tabIndex={0}
-                    {...createCalmTapHandler(() => onOpenSubscription?.(sub))}
+                    {...createTapAndLongPressHandlers(
+                      () => onOpenSubscription?.(sub),
+                      () => setSubMenu(sub)
+                    )}
                     className="group relative aspect-square rounded-2xl overflow-hidden bg-zinc-900 border border-white/[0.08] hover:border-white/20 transition-all cursor-pointer select-none shadow-lg touch-pan-y"
                   >
                     <CoverArt
@@ -2204,8 +2199,18 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                   <div
                     role="button"
                     tabIndex={0}
-                    {...createCalmTapHandler(() =>
-                      collectionSelectMode ? toggleSelect() : onOpenCollection({ kind: 'favorites' })
+                    {...createTapAndLongPressHandlers(
+                      () =>
+                        collectionSelectMode ? toggleSelect() : onOpenCollection({ kind: 'favorites' }),
+                      () => {
+                        setConfirmMenuDeleteFolder(false);
+                        setCollectionMenu({
+                          title: translate(lang, 'favorites'),
+                          subtitle: `${likedTrackIds.size} ${translate(lang, 'tracks')}`,
+                          tracks: allTracks.filter((t) => likedTrackIds.has(t.id)),
+                          target: { kind: 'favorites' },
+                        });
+                      }
                     )}
                     className={`group relative snap-start rounded-xl border p-2.5 flex flex-col items-center cursor-pointer select-none transition-all active:scale-[0.98] touch-pan-y ${
                       selected
@@ -2275,8 +2280,18 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                   <div
                     role="button"
                     tabIndex={0}
-                    {...createCalmTapHandler(() =>
-                      collectionSelectMode ? toggleSelect() : onOpenCollection({ kind: 'downloads' })
+                    {...createTapAndLongPressHandlers(
+                      () =>
+                        collectionSelectMode ? toggleSelect() : onOpenCollection({ kind: 'downloads' }),
+                      () => {
+                        setConfirmMenuDeleteFolder(false);
+                        setCollectionMenu({
+                          title: translate(lang, 'downloads'),
+                          subtitle: `${offlineDownloads.length} ${translate(lang, 'tracks')}`,
+                          tracks: offlineDownloads,
+                          target: { kind: 'downloads' },
+                        });
+                      }
                     )}
                     className={`group relative snap-start rounded-xl border p-2.5 flex flex-col items-center cursor-pointer select-none transition-all active:scale-[0.98] touch-pan-y ${
                       selected
@@ -2347,10 +2362,23 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                     key={pl.id}
                     role="button"
                     tabIndex={0}
-                    {...createCalmTapHandler(() =>
-                      collectionSelectMode
-                        ? toggleSelect()
-                        : onOpenCollection({ kind: 'playlist', playlistId: pl.id })
+                    {...createTapAndLongPressHandlers(
+                      () =>
+                        collectionSelectMode
+                          ? toggleSelect()
+                          : onOpenCollection({ kind: 'playlist', playlistId: pl.id }),
+                      () => {
+                        setConfirmMenuDeleteFolder(false);
+                        setCollectionMenu({
+                          title: getCardLabel(`pl_${pl.id}`, pl.name),
+                          originalTitle: pl.name,
+                          cardKey: `pl_${pl.id}`,
+                          subtitle: `${pl.tracks.length} ${translate(lang, 'tracks')}`,
+                          tracks: pl.tracks,
+                          cover: pl.tracks[0]?.cover,
+                          target: { kind: 'playlist', playlistId: pl.id },
+                        });
+                      }
                     )}
                     className={`group relative snap-start rounded-xl border p-2.5 flex flex-col items-center cursor-pointer select-none transition-all active:scale-[0.98] touch-pan-y ${
                       selected
@@ -2429,8 +2457,21 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                     key={`fld_${name}`}
                     role="button"
                     tabIndex={0}
-                    {...createCalmTapHandler(() =>
-                      onOpenCollection({ kind: 'folder', title: displayName, tracks: list })
+                    {...createTapAndLongPressHandlers(
+                      () => onOpenCollection({ kind: 'folder', title: displayName, tracks: list }),
+                      () => {
+                        setConfirmMenuDeleteFolder(false);
+                        setCollectionMenu({
+                          title: displayName,
+                          originalTitle: name,
+                          cardKey: `fld_${name}`,
+                          subtitle: `${list.length} ${translate(lang, 'tracks')}`,
+                          tracks: list,
+                          cover: list[0]?.cover,
+                          target: { kind: 'folder', title: displayName, tracks: list },
+                          removeTracksOnConfirm: true,
+                        });
+                      }
                     )}
                     className="group relative aspect-square snap-start rounded-2xl overflow-hidden bg-zinc-900 border border-white/[0.08] hover:border-white/20 transition-all cursor-pointer select-none shadow-lg touch-pan-y"
                     style={cardFlowMode === 'horizontal' ? { touchAction: 'pan-x pan-y' } : undefined}
@@ -2485,8 +2526,18 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                 key={`gen_${name}`}
                 role="button"
                 tabIndex={0}
-                {...createCalmTapHandler(() =>
-                  onOpenCollection({ kind: 'genre', title: name, tracks: list })
+                {...createTapAndLongPressHandlers(
+                  () => onOpenCollection({ kind: 'genre', title: name, tracks: list }),
+                  () => {
+                    setConfirmMenuDeleteFolder(false);
+                    setCollectionMenu({
+                      title: name,
+                      subtitle: `${list.length} ${translate(lang, 'tracks')}`,
+                      tracks: list,
+                      cover: list[0]?.cover,
+                      target: { kind: 'genre', title: name, tracks: list },
+                    });
+                  }
                 )}
                 className="group relative aspect-square snap-start rounded-2xl overflow-hidden bg-zinc-900 border border-white/[0.08] hover:border-white/20 transition-all cursor-pointer select-none shadow-lg touch-pan-y"
                 style={cardFlowMode === 'horizontal' ? { touchAction: 'pan-x pan-y' } : undefined}
@@ -2541,19 +2592,33 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                     key={`alb_${name}`}
                     role="button"
                     tabIndex={0}
-                    {...createCalmTapHandler(() => {
-                      if (collectionSelectMode) {
-                        setSelectedCollectionKeys((prev) => {
-                          const next = new Set(prev);
-                          const k = `alb_${name}`;
-                          if (next.has(k)) next.delete(k);
-                          else next.add(k);
-                          return next;
+                    {...createTapAndLongPressHandlers(
+                      () => {
+                        if (collectionSelectMode) {
+                          setSelectedCollectionKeys((prev) => {
+                            const next = new Set(prev);
+                            const k = `alb_${name}`;
+                            if (next.has(k)) next.delete(k);
+                            else next.add(k);
+                            return next;
+                          });
+                        } else {
+                          onOpenCollection(target);
+                        }
+                      },
+                      () => {
+                        setConfirmMenuDeleteFolder(false);
+                        setCollectionMenu({
+                          title: displayName,
+                          originalTitle: name,
+                          cardKey: `alb_${name}`,
+                          subtitle: `${list[0]?.artist || ''} · ${list.length} ${translate(lang, 'tracks')}`,
+                          tracks: list,
+                          cover: list[0]?.cover,
+                          target,
                         });
-                      } else {
-                        onOpenCollection(target);
                       }
-                    })}
+                    )}
                     className={`group relative snap-start rounded-xl border p-2.5 flex flex-col items-center cursor-pointer select-none transition-all active:scale-[0.98] touch-pan-y ${
                       selectedCollectionKeys.has(`alb_${name}`)
                         ? 'border-white/20'
@@ -2637,18 +2702,34 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                   key={artKey}
                   role="button"
                   tabIndex={0}
-                  {...createCalmTapHandler(() => {
-                    if (collectionSelectMode) {
-                      setSelectedCollectionKeys((prev) => {
-                        const next = new Set(prev);
-                        if (next.has(artKey)) next.delete(artKey);
-                        else next.add(artKey);
-                        return next;
+                  {...createTapAndLongPressHandlers(
+                    () => {
+                      if (collectionSelectMode) {
+                        setSelectedCollectionKeys((prev) => {
+                          const next = new Set(prev);
+                          if (next.has(artKey)) next.delete(artKey);
+                          else next.add(artKey);
+                          return next;
+                        });
+                      } else {
+                        onOpenCollection(target);
+                      }
+                    },
+                    () => {
+                      setConfirmMenuDeleteFolder(false);
+                      setCollectionMenu({
+                        title: name,
+                        subtitle:
+                          list.length > 0
+                            ? `${list.length} ${translate(lang, 'tracks')}`
+                            : imported?.genre || (es ? 'Ver perfil' : 'View profile'),
+                        tracks: list,
+                        cover: previewCover,
+                        target,
+                        importedArtistId: imported?.id,
                       });
-                    } else {
-                      onOpenCollection(target);
                     }
-                  })}
+                  )}
                   className={`group relative snap-start rounded-xl border p-2.5 flex flex-col items-center cursor-pointer select-none transition-all active:scale-[0.98] touch-pan-y ${
                     selected
                       ? 'border-white/20'
@@ -2719,35 +2800,114 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
         </div>
       )}
 
-      {/* Three-dots Quick Options Sheet for Library Collection Cards */}
-      {collectionMenu && (
+      {/* Three-dots / Long-press Characteristics & Options Sheet for Library Collection Cards */}
+      {collectionMenu && (() => {
+        const menuChars = summarizeCollectionCharacteristics(collectionMenu.tracks, es);
+        const menuKindLabel =
+          collectionMenu.target.kind === 'folder'
+            ? es
+              ? 'Carpeta'
+              : 'Folder'
+            : collectionMenu.target.kind === 'album'
+            ? es
+              ? 'Álbum'
+              : 'Album'
+            : collectionMenu.target.kind === 'playlist'
+            ? 'Playlist'
+            : collectionMenu.target.kind === 'artist'
+            ? es
+              ? 'Artista'
+              : 'Artist'
+            : collectionMenu.target.kind === 'genre'
+            ? es
+              ? 'Género'
+              : 'Genre'
+            : collectionMenu.target.kind === 'favorites'
+            ? translate(lang, 'favorites')
+            : translate(lang, 'downloads');
+        return (
         <div
           className="fixed inset-0 z-[95] bg-black/75 backdrop-blur-sm flex items-end sm:items-center justify-center p-3 sm:p-6"
-          onClick={() => setCollectionMenu(null)}
+          onClick={() => {
+            setCollectionMenu(null);
+            setConfirmMenuDeleteFolder(false);
+          }}
         >
           <div
-            className="w-full max-w-md rounded-3xl bg-[#141417] border border-white/15 p-4 space-y-2 shadow-2xl"
+            className="w-full max-w-md max-h-[88vh] overflow-y-auto rounded-3xl bg-[#141417] border border-white/15 p-4 space-y-2 shadow-2xl"
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="flex items-center gap-3 pb-2 border-b border-white/10">
-              <div className="w-12 h-12 rounded-xl overflow-hidden bg-zinc-900 shrink-0 border border-white/10">
-                <CoverArt
-                  track={collectionMenu.tracks[0]}
-                  src={collectionMenu.cover}
-                  alt={collectionMenu.title}
-                  className="w-full h-full"
-                  rounded="rounded-xl"
-                />
+            <div className="flex items-start gap-3 pb-2.5 border-b border-white/10">
+              <div className="w-14 h-14 rounded-2xl overflow-hidden bg-zinc-900 shrink-0 border border-white/10 flex items-center justify-center">
+                {collectionMenu.tracks[0] || collectionMenu.cover ? (
+                  <CoverArt
+                    track={collectionMenu.tracks[0]}
+                    src={collectionMenu.cover}
+                    alt={collectionMenu.title}
+                    className="w-full h-full"
+                    rounded="rounded-2xl"
+                  />
+                ) : collectionMenu.target.kind === 'folder' ? (
+                  <Folder className="w-7 h-7" style={{ color: accentColor }} />
+                ) : (
+                  <Music2 className="w-7 h-7 text-zinc-400" />
+                )}
               </div>
               <div className="min-w-0 flex-1">
+                <p className="text-[10px] font-bold uppercase tracking-wider text-zinc-400">
+                  {menuKindLabel}
+                </p>
                 <p className="text-sm font-bold text-white truncate">{collectionMenu.title}</p>
                 {collectionMenu.subtitle && (
                   <p className="text-xs text-zinc-400 truncate mt-0.5">{collectionMenu.subtitle}</p>
                 )}
+                {menuChars.trackCount > 0 && (
+                  <div className="flex flex-wrap items-center gap-1 mt-2">
+                    <span className="px-2 py-0.5 rounded-md bg-white/[0.07] text-[10px] font-semibold text-zinc-200 font-mono-tabular">
+                      {menuChars.trackCount} {es ? 'pistas' : 'tracks'}
+                    </span>
+                    {menuChars.totalDurationLabel && (
+                      <span className="px-2 py-0.5 rounded-md bg-white/[0.07] text-[10px] font-semibold text-zinc-200 font-mono-tabular">
+                        {menuChars.totalDurationLabel}
+                      </span>
+                    )}
+                    {menuChars.totalSizeLabel && (
+                      <span className="px-2 py-0.5 rounded-md bg-white/[0.07] text-[10px] font-semibold text-zinc-200 font-mono-tabular">
+                        {menuChars.totalSizeLabel}
+                      </span>
+                    )}
+                    {menuChars.yearLabel && (
+                      <span className="px-2 py-0.5 rounded-md bg-white/[0.07] text-[10px] font-semibold text-zinc-200 font-mono-tabular">
+                        {menuChars.yearLabel}
+                      </span>
+                    )}
+                    {menuChars.genreLabel && (
+                      <span className="px-2 py-0.5 rounded-md bg-white/[0.07] text-[10px] font-semibold text-zinc-200">
+                        {menuChars.genreLabel}
+                      </span>
+                    )}
+                    {menuChars.codecSummary.map((c) => (
+                      <span
+                        key={c}
+                        className="px-2 py-0.5 rounded-md bg-sky-500/15 text-[10px] font-bold text-sky-300 font-mono-tabular"
+                      >
+                        {c}
+                      </span>
+                    ))}
+                    {menuChars.videoCount > 0 && (
+                      <span className="px-2 py-0.5 rounded-md bg-white/[0.07] text-[10px] font-semibold text-zinc-200">
+                        {menuChars.videoCount} {es ? 'vídeos' : 'videos'}
+                      </span>
+                    )}
+                  </div>
+                )}
               </div>
               <button
                 type="button"
-                onClick={() => setCollectionMenu(null)}
+                onClick={() => {
+                  setCollectionMenu(null);
+                  setConfirmMenuDeleteFolder(false);
+                }}
                 className="w-9 h-9 rounded-full hover:bg-white/10 text-zinc-400 hover:text-white flex items-center justify-center shrink-0"
                 aria-label={es ? 'Cerrar' : 'Close'}
               >
@@ -2872,14 +3032,103 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                 onClick={() => {
                   const key = collectionMenu.cardKey!;
                   const original = collectionMenu.originalTitle || collectionMenu.title;
+                  const target = collectionMenu.target;
+                  const renameKind =
+                    target.kind === 'playlist'
+                      ? 'playlist'
+                      : target.kind === 'album'
+                      ? 'album'
+                      : target.kind === 'folder'
+                      ? 'folder'
+                      : 'card';
+                  const plId = target.kind === 'playlist' ? target.playlistId : undefined;
                   setCollectionMenu(null);
-                  openRenameDialog(key, original);
+                  setConfirmMenuDeleteFolder(false);
+                  openRenameDialog(key, original, renameKind, plId);
                 }}
                 className="w-full px-3.5 py-3 rounded-2xl hover:bg-white/10 text-sm font-medium text-white flex items-center gap-3 text-left transition-colors"
               >
                 <Pencil className="w-4 h-4 shrink-0 mix-neon-icon" />
-                <span>{es ? 'Cambiar nombre de tarjeta' : 'Rename card'}</span>
+                <span>
+                  {collectionMenu.target.kind === 'folder'
+                    ? es
+                      ? 'Cambiar nombre de carpeta'
+                      : 'Rename folder'
+                    : collectionMenu.target.kind === 'album'
+                    ? es
+                      ? 'Cambiar nombre de álbum'
+                      : 'Rename album'
+                    : collectionMenu.target.kind === 'playlist'
+                    ? es
+                      ? 'Cambiar nombre de playlist'
+                      : 'Rename playlist'
+                    : es
+                    ? 'Cambiar nombre'
+                    : 'Rename'}
+                </span>
               </button>
+            )}
+
+            {collectionMenu.registeredFolder?.needsPermission && onReauthorizeFolder && (
+              <button
+                type="button"
+                onClick={() => {
+                  const rfId = collectionMenu.registeredFolder!.id;
+                  setCollectionMenu(null);
+                  setConfirmMenuDeleteFolder(false);
+                  onReauthorizeFolder(rfId);
+                }}
+                className="w-full px-3.5 py-3 rounded-2xl hover:bg-amber-500/15 text-sm font-medium text-amber-300 flex items-center gap-3 text-left transition-colors"
+              >
+                <RefreshCw className="w-4 h-4 shrink-0" />
+                <span>{es ? 'Re-autorizar carpeta' : 'Re-grant folder access'}</span>
+              </button>
+            )}
+
+            {(collectionMenu.registeredFolder || collectionMenu.removeTracksOnConfirm) && (
+              confirmMenuDeleteFolder ? (
+                <div className="flex items-center justify-between gap-2 px-3.5 py-2.5 rounded-2xl bg-rose-500/15 border border-rose-500/30">
+                  <span className="text-xs font-semibold text-rose-200">
+                    {es
+                      ? `¿Eliminar (${collectionMenu.tracks.length} pistas)?`
+                      : `Delete (${collectionMenu.tracks.length} tracks)?`}
+                  </span>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (collectionMenu.tracks.length) {
+                          onRemoveLocalTracks(collectionMenu.tracks);
+                        }
+                        if (collectionMenu.registeredFolder) {
+                          onRemoveRegisteredFolder(collectionMenu.registeredFolder.id);
+                        }
+                        setConfirmMenuDeleteFolder(false);
+                        setCollectionMenu(null);
+                      }}
+                      className="min-h-[32px] px-3 rounded-full bg-rose-500 text-xs font-bold text-white"
+                    >
+                      {es ? 'Sí' : 'Yes'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setConfirmMenuDeleteFolder(false)}
+                      className="min-h-[32px] px-3 rounded-full bg-white/10 text-xs font-semibold text-zinc-200"
+                    >
+                      {es ? 'No' : 'No'}
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setConfirmMenuDeleteFolder(true)}
+                  className="w-full px-3.5 py-3 rounded-2xl hover:bg-rose-500/15 text-sm font-medium text-rose-300 flex items-center gap-3 text-left transition-colors"
+                >
+                  <Trash2 className="w-4 h-4 shrink-0" />
+                  <span>{es ? 'Eliminar carpeta y canciones' : 'Delete folder & songs'}</span>
+                </button>
+              )
             )}
 
             {collectionMenu.target.kind === 'playlist' && (
@@ -3004,6 +3253,61 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
             )}
           </div>
         </div>
+        );
+      })()}
+
+      {hubCardMenu && (
+        <div
+          className="fixed inset-0 z-[95] bg-black/75 backdrop-blur-sm flex items-end sm:items-center justify-center p-3 sm:p-6"
+          onClick={() => setHubCardMenu(null)}
+        >
+          <div
+            className="w-full max-w-sm rounded-3xl bg-[#141417] border border-white/15 p-4 space-y-2 shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between gap-2 pb-2 border-b border-white/10">
+              <div className="min-w-0">
+                <p className="text-[10px] font-bold uppercase tracking-wider text-zinc-400">
+                  {es ? 'Acceso rápido' : 'Library shortcut'}
+                </p>
+                <p className="text-sm font-bold text-white truncate">{hubCardMenu.displayLabel}</p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setHubCardMenu(null)}
+                className="w-8 h-8 rounded-full hover:bg-white/10 text-zinc-400 hover:text-white flex items-center justify-center shrink-0"
+                aria-label={es ? 'Cerrar' : 'Close'}
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                const fn = hubCardMenu.onClick;
+                setHubCardMenu(null);
+                fn();
+              }}
+              className="w-full px-3.5 py-3 rounded-2xl hover:bg-white/10 text-sm font-medium text-white flex items-center gap-3 text-left transition-colors"
+            >
+              <ExternalLink className="w-4 h-4 shrink-0" style={{ color: accentColor }} />
+              <span>{es ? 'Abrir sección' : 'Open section'}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                const key = hubCardMenu.cardKey;
+                const orig = hubCardMenu.originalLabel;
+                setHubCardMenu(null);
+                openRenameDialog(key, orig, 'card');
+              }}
+              className="w-full px-3.5 py-3 rounded-2xl hover:bg-white/10 text-sm font-medium text-white flex items-center gap-3 text-left transition-colors"
+            >
+              <Pencil className="w-4 h-4 shrink-0 mix-neon-icon" />
+              <span>{es ? 'Cambiar nombre' : 'Rename'}</span>
+            </button>
+          </div>
+        </div>
       )}
 
       {subMenu && (
@@ -3078,81 +3382,50 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
         />
       )}
 
-      {/* Rename Library Card Modal (preserves original ID, tracks & action) */}
-      {renameTarget && (
-        <div
-          className="fixed inset-0 z-[98] bg-black/75 backdrop-blur-sm flex items-center justify-center p-4"
-          onClick={() => setRenameTarget(null)}
-        >
-          <div
-            className="w-full max-w-sm rounded-3xl bg-[#141417]/95 border border-white/15 p-5 space-y-4 shadow-2xl"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="flex items-center justify-between gap-2">
-              <div className="flex items-center gap-2 min-w-0">
-                <Pencil className="w-4 h-4 shrink-0 mix-neon-icon" />
-                <h3 className="font-display text-base font-bold text-white truncate">
-                  {es ? 'Cambiar nombre de tarjeta' : 'Rename card'}
-                </h3>
-              </div>
-              <button
-                type="button"
-                onClick={() => setRenameTarget(null)}
-                className="w-8 h-8 rounded-full hover:bg-white/10 text-zinc-400 hover:text-white flex items-center justify-center shrink-0"
-                aria-label={es ? 'Cerrar' : 'Close'}
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-            <p className="text-xs text-zinc-400">
-              {es
-                ? 'La tarjeta conserva todas sus canciones, vídeos y función original.'
-                : 'The card keeps all its tracks, videos, and original function.'}
-            </p>
-            <input
-              type="text"
-              value={renameDraft}
-              onChange={(e) => setRenameDraft(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter') saveCardLabel(renameTarget.key, renameDraft);
-              }}
-              placeholder={renameTarget.originalLabel}
-              className="w-full h-11 px-3.5 rounded-xl bg-black/60 border border-white/15 text-sm text-white placeholder:text-zinc-500 focus:outline-none focus:border-white/40"
-              autoFocus
-            />
-            <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-              {cardLabels[renameTarget.key] ? (
-                <button
-                  type="button"
-                  onClick={() => saveCardLabel(renameTarget.key, '')}
-                  className="text-xs font-semibold text-zinc-400 hover:text-white"
-                >
-                  {es ? 'Restaurar original' : 'Restore original'}
-                </button>
-              ) : (
-                <span />
-              )}
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => setRenameTarget(null)}
-                  className="min-h-[38px] px-3.5 rounded-xl bg-white/10 text-xs font-semibold text-zinc-200 hover:bg-white/15"
-                >
-                  {es ? 'Cancelar' : 'Cancel'}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => saveCardLabel(renameTarget.key, renameDraft)}
-                  className="min-h-[38px] px-4 rounded-xl text-xs font-bold text-black"
-                  style={{ backgroundColor: accentColor }}
-                >
-                  {es ? 'Guardar' : 'Save'}
-                </button>
-              </div>
-            </div>
-          </div>
-        </div>
-      )}
+      {/* Rename Folder / Album / Playlist / Card Modal */}
+      <RenameItemModal
+        isOpen={Boolean(renameTarget)}
+        es={es}
+        title={
+          renameTarget?.kind === 'folder'
+            ? es
+              ? 'Cambiar nombre de carpeta'
+              : 'Rename folder'
+            : renameTarget?.kind === 'album'
+            ? es
+              ? 'Cambiar nombre de álbum'
+              : 'Rename album'
+            : renameTarget?.kind === 'playlist'
+            ? es
+              ? 'Cambiar nombre de playlist'
+              : 'Rename playlist'
+            : es
+            ? 'Cambiar nombre'
+            : 'Rename'
+        }
+        description={
+          renameTarget?.kind === 'playlist'
+            ? es
+              ? 'Actualiza el nombre de tu playlist conservando todas sus canciones.'
+              : 'Updates your playlist name while keeping all its songs.'
+            : es
+            ? 'Conserva todas sus canciones, vídeos, carátulas y función original.'
+            : 'Keeps all tracks, videos, covers, and original function.'
+        }
+        initialValue={
+          renameTarget ? getCardLabel(renameTarget.key, renameTarget.originalLabel) : ''
+        }
+        placeholder={renameTarget?.originalLabel}
+        accentColor={accentColor}
+        canRestore={Boolean(renameTarget && renameTarget.kind !== 'playlist' && cardLabels[renameTarget.key])}
+        onRestore={() => {
+          if (renameTarget) saveCardLabel(renameTarget.key, '', renameTarget.kind, renameTarget.playlistId);
+        }}
+        onSave={(next) => {
+          if (renameTarget) saveCardLabel(renameTarget.key, next, renameTarget.kind, renameTarget.playlistId);
+        }}
+        onClose={() => setRenameTarget(null)}
+      />
       {/* Floating Multi-Select Accent Pill Action Bar matching reference */}
       {collectionSelectMode && (subtab === 'albums' || subtab === 'artists' || subtab === 'playlists') && (() => {
         const allItems: Array<{ key: string; tracks: Track[] }> =

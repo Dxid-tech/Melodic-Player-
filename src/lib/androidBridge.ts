@@ -446,6 +446,12 @@ export interface AndroidLocalMeta {
   discNumber?: string;
   duration?: number;
   bitrate?: number;
+  codec?: string;
+  sampleRate?: number;
+  bitDepth?: number;
+  channels?: number;
+  mimeType?: string;
+  hasEmbeddedCover?: boolean;
   sidecarLyricsFile?: string;
   sidecarCoverFile?: string;
 }

@@ -6,6 +6,8 @@ import android.content.Context;
 import android.content.res.AssetFileDescriptor;
 import android.database.Cursor;
 import android.graphics.Bitmap;
+import android.media.MediaExtractor;
+import android.media.MediaFormat;
 import android.media.MediaMetadataRetriever;
 import android.net.Uri;
 import android.os.Build;
@@ -586,6 +588,7 @@ public class MelodicLoopbackServer {
                     if (bps > 0) json.put("bitrate", Math.round(bps / 1000.0));
                 } catch (Exception ignored) {}
             }
+            enrichJsonWithCodecInfo(json, songUri, mmr);
         } catch (Exception ignored) {
         } finally {
             try {
@@ -975,6 +978,7 @@ public class MelodicLoopbackServer {
                     if (bps > 0) json.put("bitrate", Math.round(bps / 1000.0));
                 } catch (Exception ignored) {}
             }
+            enrichJsonWithCodecInfo(json, contentUri, mmr);
         } catch (Exception ignored) {
         } finally {
             try {
@@ -991,6 +995,255 @@ public class MelodicLoopbackServer {
         out.flush();
     }
 
+    private void enrichJsonWithCodecInfo(JSONObject json, Uri contentUri, MediaMetadataRetriever mmr) {
+        String mime = null;
+        int sampleRate = 0;
+        int bitDepth = 0;
+        int channels = 0;
+        int bitrateKbps = json.optInt("bitrate", 0);
+
+        try {
+            byte[] embedded = mmr.getEmbeddedPicture();
+            json.put("hasEmbeddedCover", embedded != null && embedded.length > 0);
+        } catch (Exception ignored) {}
+
+        try {
+            mime = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_MIMETYPE);
+        } catch (Exception ignored) {}
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            try {
+                String sr = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_SAMPLERATE);
+                if (sr != null) sampleRate = Integer.parseInt(sr.trim());
+            } catch (Exception ignored) {}
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            try {
+                String bps = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_BITS_PER_SAMPLE);
+                if (bps != null) bitDepth = Integer.parseInt(bps.trim());
+            } catch (Exception ignored) {}
+        }
+
+        MediaExtractor extractor = new MediaExtractor();
+        try {
+            extractor.setDataSource(appContext, contentUri, null);
+            int trackCount = extractor.getTrackCount();
+            for (int i = 0; i < trackCount; i++) {
+                MediaFormat format = extractor.getTrackFormat(i);
+                String tMime = format.containsKey(MediaFormat.KEY_MIME)
+                    ? format.getString(MediaFormat.KEY_MIME)
+                    : null;
+                if (tMime != null && tMime.toLowerCase(Locale.ROOT).startsWith("audio/")) {
+                    mime = tMime;
+                    if (format.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
+                        int sr = format.getInteger(MediaFormat.KEY_SAMPLE_RATE);
+                        if (sr > 0) sampleRate = sr;
+                    }
+                    if (format.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
+                        int ch = format.getInteger(MediaFormat.KEY_CHANNEL_COUNT);
+                        if (ch > 0) channels = ch;
+                    }
+                    if (bitrateKbps <= 0 && format.containsKey(MediaFormat.KEY_BIT_RATE)) {
+                        int br = format.getInteger(MediaFormat.KEY_BIT_RATE);
+                        if (br > 0) bitrateKbps = Math.round(br / 1000.0f);
+                    }
+                    if (bitDepth <= 0 && format.containsKey("bits-per-sample")) {
+                        int b = format.getInteger("bits-per-sample");
+                        if (b > 0) bitDepth = b;
+                    }
+                    break;
+                }
+            }
+        } catch (Exception ignored) {
+        } finally {
+            try {
+                extractor.release();
+            } catch (Exception ignored) {}
+        }
+
+        try {
+            if (mime != null && !mime.trim().isEmpty()) json.put("mimeType", mime.trim());
+            if (sampleRate > 0) json.put("sampleRate", sampleRate);
+            if (bitDepth > 0) json.put("bitDepth", bitDepth);
+            if (channels > 0) json.put("channels", channels);
+            if (bitrateKbps > 0) json.put("bitrate", bitrateKbps);
+            String label = buildCodecLabel(mime, bitrateKbps, sampleRate, bitDepth, channels);
+            if (!label.isEmpty()) json.put("codec", label);
+        } catch (Exception ignored) {}
+    }
+
+    private static String buildCodecLabel(String mime, int bitrateKbps, int sampleRate, int bitDepth, int channels) {
+        String lower = mime == null ? "" : mime.toLowerCase(Locale.ROOT);
+        String base = "";
+        if (lower.contains("flac")) base = "FLAC";
+        else if (lower.contains("alac")) base = "ALAC";
+        else if (lower.contains("mpeg") || lower.contains("mp3")) base = "MP3";
+        else if (lower.contains("opus")) base = "Opus";
+        else if (lower.contains("vorbis")) base = "Vorbis";
+        else if (lower.contains("mp4a") || lower.contains("aac")) base = "AAC";
+        else if (lower.contains("raw") || lower.contains("wav") || lower.contains("pcm")) base = "PCM WAV";
+        else if (lower.contains("eac3") || lower.contains("e-ac-3")) base = "E-AC-3";
+        else if (lower.contains("ac3") || lower.contains("ac-3")) base = "AC-3";
+        else if (lower.contains("amr")) base = "AMR";
+        else if (lower.contains("dsd")) base = "DSD";
+        else if (!lower.isEmpty()) {
+            int slash = lower.indexOf('/');
+            base = (slash >= 0 ? lower.substring(slash + 1) : lower).toUpperCase(Locale.ROOT);
+        }
+
+        if (base.isEmpty() && bitrateKbps <= 0 && sampleRate <= 0) return "";
+
+        StringBuilder sb = new StringBuilder();
+        if (!base.isEmpty()) sb.append(base);
+        if (bitDepth >= 8 && bitDepth <= 32 && (base.equals("FLAC") || base.equals("ALAC") || base.startsWith("PCM"))) {
+            if (sb.length() > 0) sb.append(" · ");
+            sb.append(bitDepth).append("-bit");
+        } else if (bitrateKbps > 0) {
+            if (sb.length() > 0) sb.append(" · ");
+            sb.append(bitrateKbps).append(" kbps");
+        }
+        if (sampleRate >= 8000) {
+            if (sb.length() > 0) sb.append(" · ");
+            if (sampleRate % 1000 == 0) {
+                sb.append(sampleRate / 1000).append(" kHz");
+            } else {
+                sb.append(String.format(Locale.US, "%.1f kHz", sampleRate / 1000.0));
+            }
+        }
+        if (channels == 1) {
+            if (sb.length() > 0) sb.append(" · ");
+            sb.append("Mono");
+        } else if (channels == 2) {
+            if (sb.length() > 0) sb.append(" · ");
+            sb.append("Estéreo");
+        } else if (channels > 2) {
+            if (sb.length() > 0) sb.append(" · ");
+            sb.append(channels).append("ch");
+        }
+        return sb.toString();
+    }
+
+    private static String inferAudioContentType(String urlStr, String upstreamType) {
+        String raw = upstreamType == null ? "" : upstreamType.trim();
+        String base = raw.split(";")[0].trim().toLowerCase(Locale.ROOT);
+        if (!base.isEmpty() && !"application/octet-stream".equals(base) && !"binary/octet-stream".equals(base)) {
+            return raw;
+        }
+        String path = urlStr == null ? "" : urlStr.split("\\?")[0].split("#")[0].toLowerCase(Locale.ROOT);
+        if (path.endsWith(".mp3")) return "audio/mpeg";
+        if (path.endsWith(".aac") || path.endsWith(".aacp")) return "audio/aac";
+        if (path.endsWith(".m4a") || path.endsWith(".mp4")) return "audio/mp4";
+        if (path.endsWith(".ogg") || path.endsWith(".oga")) return "audio/ogg";
+        if (path.endsWith(".opus")) return "audio/opus";
+        if (path.endsWith(".flac")) return "audio/flac";
+        if (path.endsWith(".wav")) return "audio/wav";
+        if (path.endsWith(".webm")) return "audio/webm";
+        if (path.endsWith(".m3u8")) return "application/vnd.apple.mpegurl";
+        if (path.endsWith(".m3u")) return "audio/x-mpegurl";
+        if (path.endsWith(".pls")) return "audio/x-scpls";
+        return base.isEmpty() ? "audio/mpeg" : raw;
+    }
+
+    private boolean proxyRawShoutcastHttp(
+        OutputStream out,
+        String targetUrl,
+        Map<String, String> reqHeaders,
+        boolean headOnly
+    ) {
+        Socket rawSocket = null;
+        try {
+            URL u = new URL(targetUrl);
+            if (!"http".equalsIgnoreCase(u.getProtocol()) || !isSafeExternalUrl(targetUrl)) {
+                return false;
+            }
+            String host = u.getHost();
+            int port = u.getPort() > 0 ? u.getPort() : 80;
+            String hostHeader = u.getPort() > 0 ? (host + ":" + port) : host;
+            String pathPart = (u.getPath() == null || u.getPath().isEmpty()) ? "/" : u.getPath();
+            if (u.getQuery() != null && !u.getQuery().isEmpty()) {
+                pathPart = pathPart + "?" + u.getQuery();
+            }
+            rawSocket = new Socket();
+            rawSocket.connect(new java.net.InetSocketAddress(host, port), 10000);
+            rawSocket.setSoTimeout(60000);
+
+            StringBuilder reqSb = new StringBuilder();
+            reqSb.append(headOnly ? "HEAD " : "GET ").append(pathPart).append(" HTTP/1.0\r\n");
+            reqSb.append("Host: ").append(hostHeader).append("\r\n");
+            reqSb.append("User-Agent: ").append(USER_AGENT).append("\r\n");
+            reqSb.append("Accept: */*\r\n");
+            reqSb.append("Icy-MetaData: 0\r\n");
+            String range = reqHeaders.get("range");
+            if (range != null && !range.isEmpty()) {
+                reqSb.append("Range: ").append(range).append("\r\n");
+            }
+            reqSb.append("Connection: close\r\n\r\n");
+
+            OutputStream upOut = rawSocket.getOutputStream();
+            upOut.write(reqSb.toString().getBytes(StandardCharsets.US_ASCII));
+            upOut.flush();
+
+            InputStream upIn = rawSocket.getInputStream();
+            ByteArrayOutputStream headerBuf = new ByteArrayOutputStream();
+            int prev = -1;
+            int b;
+            int state = 0;
+            while ((b = upIn.read()) != -1) {
+                headerBuf.write(b);
+                if (headerBuf.size() > 16384) return false;
+                if (state == 0 && b == '\r') state = 1;
+                else if (state == 1 && b == '\n') state = 2;
+                else if (state == 2 && b == '\r') state = 3;
+                else if (state == 3 && b == '\n') break;
+                else if (prev == '\n' && b == '\n') break;
+                else state = (b == '\r') ? 1 : 0;
+                prev = b;
+            }
+            String headerText = headerBuf.toString("ISO-8859-1");
+            String[] lines = headerText.split("\\r?\\n");
+            if (lines.length == 0) return false;
+            String statusLine = lines[0].trim();
+            if (!statusLine.startsWith("ICY ") && !statusLine.startsWith("HTTP/")) return false;
+            String[] parts = statusLine.split("\\s+");
+            int status = parts.length >= 2 ? Integer.parseInt(parts[1]) : 200;
+            if (status >= 400 || (status >= 300 && status < 400)) return false;
+
+            String contentType = null;
+            long contentLen = -1;
+            Map<String, String> extra = new HashMap<>();
+            extra.put("Cache-Control", "no-store");
+            extra.put("X-Accel-Buffering", "no");
+            for (int i = 1; i < lines.length; i++) {
+                int colon = lines[i].indexOf(':');
+                if (colon <= 0) continue;
+                String k = lines[i].substring(0, colon).trim().toLowerCase(Locale.ROOT);
+                String v = lines[i].substring(colon + 1).trim();
+                if ("content-type".equals(k)) contentType = v;
+                else if ("content-length".equals(k)) {
+                    try { contentLen = Long.parseLong(v); } catch (NumberFormatException ignored) {}
+                } else if ("accept-ranges".equals(k)) extra.put("Accept-Ranges", v);
+                else if ("content-range".equals(k)) extra.put("Content-Range", v);
+            }
+
+            writeHeaders(out, status, status == 206 ? "Partial Content" : "OK", inferAudioContentType(targetUrl, contentType), contentLen, extra);
+            if (!headOnly && status != 204 && status != 304) {
+                byte[] buf = new byte[16384];
+                int read;
+                while ((read = upIn.read(buf)) != -1) {
+                    out.write(buf, 0, read);
+                }
+            }
+            out.flush();
+            return true;
+        } catch (Exception ignored) {
+            return false;
+        } finally {
+            if (rawSocket != null) {
+                try { rawSocket.close(); } catch (IOException ignored) {}
+            }
+        }
+    }
+
     private void handleRemoteProxy(
         OutputStream out,
         Map<String, String> params,
@@ -1004,19 +1257,22 @@ public class MelodicLoopbackServer {
         }
 
         HttpURLConnection conn = null;
+        String currentUrl = targetUrl;
+        boolean headersSent = false;
         try {
-            String currentUrl = targetUrl;
-            for (int hop = 0; hop < 5; hop++) {
+            for (int hop = 0; hop < 6; hop++) {
                 if (!isSafeExternalUrl(currentUrl)) {
                     sendSimpleResponse(out, 400, "Bad Request", "text/plain", "Blocked redirect".getBytes(StandardCharsets.UTF_8));
                     return;
                 }
                 conn = (HttpURLConnection) new URL(currentUrl).openConnection();
                 conn.setInstanceFollowRedirects(false);
-                conn.setConnectTimeout(8000);
-                conn.setReadTimeout(25000);
+                conn.setConnectTimeout(10000);
+                conn.setReadTimeout(60000);
                 conn.setRequestMethod(headOnly ? "HEAD" : "GET");
                 conn.setRequestProperty("User-Agent", USER_AGENT);
+                conn.setRequestProperty("Accept", "*/*");
+                conn.setRequestProperty("Icy-MetaData", "0");
                 String range = reqHeaders.get("range");
                 if (range != null && !range.isEmpty()) {
                     conn.setRequestProperty("Range", range);
@@ -1025,6 +1281,7 @@ public class MelodicLoopbackServer {
                 if (status == 301 || status == 302 || status == 303 || status == 307 || status == 308) {
                     String location = conn.getHeaderField("Location");
                     conn.disconnect();
+                    conn = null;
                     if (location == null || location.isEmpty()) {
                         sendSimpleResponse(out, 502, "Bad Gateway", "text/plain", new byte[0]);
                         return;
@@ -1035,16 +1292,19 @@ public class MelodicLoopbackServer {
 
                 String reason = conn.getResponseMessage();
                 if (reason == null || reason.isEmpty()) reason = status == 206 ? "Partial Content" : "OK";
-                String contentType = conn.getContentType();
+                String contentType = inferAudioContentType(currentUrl, conn.getContentType());
                 long contentLen = conn.getContentLengthLong();
                 Map<String, String> extra = new HashMap<>();
+                extra.put("Cache-Control", "no-store");
+                extra.put("X-Accel-Buffering", "no");
                 String acceptRanges = conn.getHeaderField("Accept-Ranges");
                 if (acceptRanges != null) extra.put("Accept-Ranges", acceptRanges);
                 String contentRange = conn.getHeaderField("Content-Range");
                 if (contentRange != null) extra.put("Content-Range", contentRange);
 
                 writeHeaders(out, status, reason, contentType, contentLen, extra);
-                if (!headOnly && status < 400) {
+                headersSent = true;
+                if (!headOnly && status < 400 && status != 204 && status != 304) {
                     try (InputStream upIn = conn.getInputStream()) {
                         byte[] buf = new byte[16384];
                         int read;
@@ -1058,9 +1318,16 @@ public class MelodicLoopbackServer {
             }
             sendSimpleResponse(out, 502, "Too Many Redirects", "text/plain", new byte[0]);
         } catch (IOException e) {
-            try {
-                sendSimpleResponse(out, 502, "Bad Gateway", "text/plain", new byte[0]);
-            } catch (IOException ignored) {}
+            if (!headersSent && currentUrl.toLowerCase(Locale.ROOT).startsWith("http://")) {
+                if (proxyRawShoutcastHttp(out, currentUrl, reqHeaders, headOnly)) {
+                    return;
+                }
+            }
+            if (!headersSent) {
+                try {
+                    sendSimpleResponse(out, 502, "Bad Gateway", "text/plain", new byte[0]);
+                } catch (IOException ignored) {}
+            }
         } finally {
             if (conn != null) conn.disconnect();
         }

@@ -2,7 +2,6 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
   ArrowLeft,
-  ArrowUp,
   Bell,
   BellRing,
   CheckSquare,
@@ -35,6 +34,13 @@ import { StationStarsIcon } from './StationStarsIcon';
 import { formatTime, upgradeCoverUrl } from '../lib/importers';
 import { safeApiFetchJson, searchMusicDirectClient } from '../lib/directResolver';
 import { isUnavailableTrack } from '../lib/unavailableTracks';
+import { RenameItemModal } from './RenameItemModal';
+import {
+  LIBRARY_LABELS_EVENT,
+  readLibraryLabels,
+  saveLibraryLabel,
+} from '../lib/libraryLabels';
+import { createTapAndLongPressHandlers } from '../lib/touchGuard';
 import { resolveLanguage, translate } from '../i18n';
 import type { ImportedArtist, Language, Playlist, RemoteCollection, Track } from '../types';
 
@@ -174,7 +180,15 @@ export const CollectionDetailView: React.FC<CollectionDetailViewProps> = ({
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
   const [coverDetailsOpen, setCoverDetailsOpen] = useState(false);
+  const [renameOpen, setRenameOpen] = useState(false);
+  const [customLabels, setCustomLabels] = useState<Record<string, string>>(() => readLibraryLabels());
   const [bulkCoverOpen, setBulkCoverOpen] = useState(false);
+
+  useEffect(() => {
+    const sync = () => setCustomLabels(readLibraryLabels());
+    window.addEventListener(LIBRARY_LABELS_EVENT, sync);
+    return () => window.removeEventListener(LIBRARY_LABELS_EVENT, sync);
+  }, []);
   const [bulkCoverUrl, setBulkCoverUrl] = useState('');
   const [bulkSelectedIds, setBulkSelectedIds] = useState<Set<string>>(() => new Set());
   const [bulkCoverBusy, setBulkCoverBusy] = useState(false);
@@ -893,6 +907,31 @@ export const CollectionDetailView: React.FC<CollectionDetailViewProps> = ({
                 </>
               )}
 
+              {(target.kind === 'album' || target.kind === 'folder') && (
+                <>
+                  <div className="my-1 border-t border-white/10" />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMenuOpen(false);
+                      setRenameOpen(true);
+                    }}
+                    className="w-full px-3 py-2.5 rounded-xl hover:bg-white/10 text-xs font-medium text-white flex items-center gap-2.5 text-left transition-colors"
+                  >
+                    <Pencil className="w-4 h-4 shrink-0 text-zinc-300" />
+                    <span className="truncate">
+                      {target.kind === 'album'
+                        ? es
+                          ? 'Cambiar nombre de álbum'
+                          : 'Rename album'
+                        : es
+                        ? 'Cambiar nombre de carpeta'
+                        : 'Rename folder'}
+                    </span>
+                  </button>
+                </>
+              )}
+
               {target.kind === 'playlist' && activePlaylist && (
                 <>
                   <div className="my-1 border-t border-white/10" />
@@ -900,19 +939,12 @@ export const CollectionDetailView: React.FC<CollectionDetailViewProps> = ({
                     type="button"
                     onClick={() => {
                       setMenuOpen(false);
-                      const next = window.prompt(
-                        es ? 'Nuevo nombre de la playlist' : 'New playlist name',
-                        activePlaylist.name
-                      );
-                      if (next && next.trim() && next.trim() !== activePlaylist.name) {
-                        onRenamePlaylist(activePlaylist.id, next);
-                        onToast(es ? 'Playlist renombrada' : 'Playlist renamed');
-                      }
+                      setRenameOpen(true);
                     }}
                     className="w-full px-3 py-2.5 rounded-xl hover:bg-white/10 text-xs font-medium text-white flex items-center gap-2.5 text-left transition-colors"
                   >
                     <Pencil className="w-4 h-4 shrink-0 text-zinc-300" />
-                    <span className="truncate">{es ? 'Renombrar playlist' : 'Rename playlist'}</span>
+                    <span className="truncate">{es ? 'Cambiar nombre de playlist' : 'Rename playlist'}</span>
                   </button>
 
                   <button
@@ -940,8 +972,11 @@ export const CollectionDetailView: React.FC<CollectionDetailViewProps> = ({
         <div className="flex flex-col sm:flex-row sm:items-end gap-4 sm:gap-6">
           <button
             type="button"
-            onClick={() => setCoverDetailsOpen(true)}
-            className={`group relative w-36 h-36 sm:w-44 sm:h-44 mx-auto sm:mx-0 shrink-0 overflow-hidden bg-zinc-950 border border-white/15 shadow-2xl flex items-center justify-center transition-transform active:scale-[0.98] ${
+            {...createTapAndLongPressHandlers(
+              () => setCoverDetailsOpen(true),
+              () => setCoverDetailsOpen(true)
+            )}
+            className={`group relative w-36 h-36 sm:w-44 sm:h-44 mx-auto sm:mx-0 shrink-0 overflow-hidden bg-zinc-950 border border-white/15 shadow-2xl flex items-center justify-center transition-transform active:scale-[0.98] select-none ${
               resolved.isRound ? 'rounded-full' : 'rounded-2xl'
             }`}
             aria-label={es ? 'Ver características y opciones de la carátula' : 'View cover details and options'}
@@ -1392,14 +1427,10 @@ export const CollectionDetailView: React.FC<CollectionDetailViewProps> = ({
                     key={`${track.id}_${idx}`}
                     role="button"
                     tabIndex={0}
-                    onClick={handleRowClick}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter' || e.key === ' ') {
-                        e.preventDefault();
-                        handleRowClick();
-                      }
-                    }}
-                    className={`flex items-center gap-3 px-3 py-2.5 cursor-pointer transition-colors hover:bg-white/[0.04] touch-pan-y ${
+                    {...createTapAndLongPressHandlers(handleRowClick, () => {
+                      if (!selectMode) onOpenContext(track);
+                    })}
+                    className={`flex items-center gap-3 px-3 py-2.5 cursor-pointer transition-colors hover:bg-white/[0.04] select-none touch-pan-y ${
                       selectMode && checked ? 'bg-rose-500/10' : active ? 'bg-white/[0.07]' : ''
                     }`}
                   >
@@ -1504,31 +1535,13 @@ export const CollectionDetailView: React.FC<CollectionDetailViewProps> = ({
               className="touch-pan-y"
             >
               {(filteredTracks.length > visibleCount || target.kind === 'artist') && (
-                <button
-                  type="button"
-                  onClick={handleLoadMoreBatch}
-                  disabled={fetchingArtist}
-                  className="w-full min-h-[46px] px-4 rounded-2xl bg-zinc-900/90 hover:bg-zinc-800 border border-white/10 text-xs font-semibold text-zinc-200 inline-flex items-center justify-center gap-2 transition-colors disabled:opacity-60"
-                >
+                <div className="h-8 flex items-center justify-center" aria-hidden="true">
                   {fetchingArtist ? (
-                    <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                    <RefreshCw className="w-4 h-4 text-zinc-400 animate-spin" />
                   ) : (
-                    <ArrowUp className="w-3.5 h-3.5" style={{ color: accentColor }} />
+                    <span className="w-1.5 h-1.5 rounded-full bg-white/30 animate-pulse" />
                   )}
-                  <span>
-                    {fetchingArtist
-                      ? es
-                        ? 'Cargando más canciones…'
-                        : 'Loading more songs…'
-                      : filteredTracks.length > visibleCount
-                      ? es
-                        ? `Desliza arriba con un dedo o pulsa para cargar más (${filteredTracks.length - visibleCount} restantes)`
-                        : `Swipe up with one finger or tap to load more (${filteredTracks.length - visibleCount} remaining)`
-                      : es
-                      ? 'Desliza arriba con un dedo para cargar más música'
-                      : 'Swipe up with one finger to load more music'}
-                  </span>
-                </button>
+                </div>
               )}
             </div>
           </div>
@@ -2068,6 +2081,87 @@ export const CollectionDetailView: React.FC<CollectionDetailViewProps> = ({
               </div>
             </div>
           </div>,
+          document.body
+        )}
+
+      {renameOpen && (target.kind === 'playlist' || target.kind === 'album' || target.kind === 'folder') &&
+        createPortal(
+          <RenameItemModal
+            isOpen={renameOpen}
+            es={es}
+            title={
+              target.kind === 'playlist'
+                ? es
+                  ? 'Cambiar nombre de playlist'
+                  : 'Rename playlist'
+                : target.kind === 'album'
+                ? es
+                  ? 'Cambiar nombre de álbum'
+                  : 'Rename album'
+                : es
+                ? 'Cambiar nombre de carpeta'
+                : 'Rename folder'
+            }
+            description={
+              target.kind === 'playlist'
+                ? es
+                  ? 'Actualiza el nombre de tu playlist conservando todas sus canciones.'
+                  : 'Updates your playlist name while keeping all its songs.'
+                : es
+                ? 'Conserva todas sus pistas, carátulas y ubicación original.'
+                : 'Keeps all tracks, covers, and original location.'
+            }
+            initialValue={
+              target.kind === 'playlist'
+                ? activePlaylist?.name || ''
+                : target.kind === 'album'
+                ? customLabels[`alb_${target.title}`] || target.title
+                : customLabels[`fld_${target.title}`] || target.title
+            }
+            placeholder={
+              target.kind === 'playlist' ? activePlaylist?.name || '' : target.title
+            }
+            accentColor={accentColor}
+            canRestore={
+              target.kind === 'album'
+                ? Boolean(customLabels[`alb_${target.title}`])
+                : target.kind === 'folder'
+                ? Boolean(customLabels[`fld_${target.title}`])
+                : false
+            }
+            onRestore={() => {
+              if (target.kind === 'album' || target.kind === 'folder') {
+                const key = target.kind === 'album' ? `alb_${target.title}` : `fld_${target.title}`;
+                setCustomLabels(saveLibraryLabel(key, ''));
+                onToast(es ? 'Nombre original restaurado' : 'Original name restored');
+              }
+              setRenameOpen(false);
+            }}
+            onSave={(next) => {
+              const trimmed = next.trim();
+              if (target.kind === 'playlist' && activePlaylist) {
+                if (trimmed && trimmed !== activePlaylist.name) {
+                  onRenamePlaylist(activePlaylist.id, trimmed);
+                  saveLibraryLabel(`pl_${activePlaylist.id}`, '');
+                  onToast(es ? 'Playlist renombrada' : 'Playlist renamed');
+                }
+              } else if (target.kind === 'album' || target.kind === 'folder') {
+                const key = target.kind === 'album' ? `alb_${target.title}` : `fld_${target.title}`;
+                setCustomLabels(saveLibraryLabel(key, trimmed));
+                onToast(
+                  trimmed
+                    ? es
+                      ? `Nombre actualizado a "${trimmed}"`
+                      : `Renamed to "${trimmed}"`
+                    : es
+                    ? 'Nombre original restaurado'
+                    : 'Original name restored'
+                );
+              }
+              setRenameOpen(false);
+            }}
+            onClose={() => setRenameOpen(false)}
+          />,
           document.body
         )}
     </div>
