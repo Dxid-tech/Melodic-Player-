@@ -4,6 +4,7 @@ import android.content.ContentResolver;
 import android.content.ContentUris;
 import android.content.Context;
 import android.content.res.AssetFileDescriptor;
+import android.database.Cursor;
 import android.graphics.Bitmap;
 import android.media.MediaMetadataRetriever;
 import android.net.Uri;
@@ -12,10 +13,12 @@ import android.provider.MediaStore;
 import android.util.Size;
 import java.io.BufferedInputStream;
 import java.io.ByteArrayOutputStream;
+import java.io.File;
 import java.io.FileInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import org.json.JSONObject;
 import java.net.HttpURLConnection;
 import java.net.InetAddress;
 import java.net.ServerSocket;
@@ -209,6 +212,10 @@ public class MelodicLoopbackServer {
                 handleLocalMedia(out, params, headers, headOnly);
             } else if ("/local-art".equals(path)) {
                 handleLocalArt(out, params, headOnly);
+            } else if ("/local-lyrics".equals(path)) {
+                handleLocalLyrics(out, params, headOnly);
+            } else if ("/local-meta".equals(path)) {
+                handleLocalMeta(out, params, headOnly);
             } else if ("/proxy".equals(path)) {
                 handleRemoteProxy(out, params, headers, headOnly);
             } else if ("/auth-bridge".equals(path) || "/".equals(path)) {
@@ -473,6 +480,17 @@ public class MelodicLoopbackServer {
             } catch (Exception ignored) {}
         }
 
+        if (artBytes == null && mediaId >= 0) {
+            File sidecarCover = findSidecarCoverFile(queryMediaFilePath(mediaId));
+            if (sidecarCover != null) {
+                byte[] loaded = readFileBounded(sidecarCover, 8 * 1024 * 1024);
+                if (loaded != null && loaded.length > 0) {
+                    artBytes = loaded;
+                    mime = guessImageMimeByName(sidecarCover.getName());
+                }
+            }
+        }
+
         if (artBytes == null || artBytes.length == 0) {
             sendSimpleResponse(out, 404, "Not Found", "text/plain", new byte[0]);
             return;
@@ -480,6 +498,12 @@ public class MelodicLoopbackServer {
 
         if (artBytes.length > 4 && (artBytes[0] & 0xFF) == 0x89 && artBytes[1] == 0x50) {
             mime = "image/png";
+        } else if (
+            artBytes.length > 12 &&
+            artBytes[0] == 'R' && artBytes[1] == 'I' && artBytes[2] == 'F' && artBytes[3] == 'F' &&
+            artBytes[8] == 'W' && artBytes[9] == 'E' && artBytes[10] == 'B' && artBytes[11] == 'P'
+        ) {
+            mime = "image/webp";
         }
         Map<String, String> extra = new HashMap<>();
         extra.put("Cache-Control", "public, max-age=86400");
@@ -488,6 +512,231 @@ public class MelodicLoopbackServer {
             out.write(artBytes);
         }
         out.flush();
+    }
+
+    private void handleLocalLyrics(OutputStream out, Map<String, String> params, boolean headOnly) throws IOException {
+        long mediaId = parseMediaIdParam(params.get("id"));
+        if (mediaId < 0) {
+            sendSimpleResponse(out, 400, "Bad Request", "text/plain", new byte[0]);
+            return;
+        }
+
+        File lyricsFile = findSidecarLyricsFile(queryMediaFilePath(mediaId));
+        if (lyricsFile == null) {
+            sendSimpleResponse(out, 404, "Not Found", "text/plain", new byte[0]);
+            return;
+        }
+
+        byte[] data = readFileBounded(lyricsFile, 512 * 1024);
+        if (data == null || data.length == 0) {
+            sendSimpleResponse(out, 404, "Not Found", "text/plain", new byte[0]);
+            return;
+        }
+
+        Map<String, String> extra = new HashMap<>();
+        extra.put("X-Lyrics-File", sanitizeHeaderValue(lyricsFile.getName()));
+        extra.put("Cache-Control", "no-store");
+        writeHeaders(out, 200, "OK", "text/plain; charset=utf-8", data.length, extra);
+        if (!headOnly) {
+            out.write(data);
+        }
+        out.flush();
+    }
+
+    private void handleLocalMeta(OutputStream out, Map<String, String> params, boolean headOnly) throws IOException {
+        long mediaId = parseMediaIdParam(params.get("id"));
+        if (mediaId < 0) {
+            sendSimpleResponse(out, 400, "Bad Request", "application/json", "{\"error\":\"Invalid id\"}".getBytes(StandardCharsets.UTF_8));
+            return;
+        }
+
+        JSONObject json = new JSONObject();
+        Uri songUri = ContentUris.withAppendedId(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, mediaId);
+        MediaMetadataRetriever mmr = new MediaMetadataRetriever();
+        try {
+            mmr.setDataSource(appContext, songUri);
+            putIfNotEmpty(json, "title", mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_TITLE));
+            putIfNotEmpty(json, "artist", mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ARTIST));
+            putIfNotEmpty(json, "album", mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ALBUM));
+            putIfNotEmpty(json, "albumArtist", mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ALBUMARTIST));
+            putIfNotEmpty(json, "genre", mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_GENRE));
+            putIfNotEmpty(json, "year", mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_YEAR));
+            putIfNotEmpty(json, "composer", mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_COMPOSER));
+            putIfNotEmpty(json, "trackNumber", mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_CD_TRACK_NUMBER));
+            putIfNotEmpty(json, "discNumber", mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DISC_NUMBER));
+            String durMs = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION);
+            if (durMs != null) {
+                try {
+                    long ms = Long.parseLong(durMs.trim());
+                    if (ms > 0) json.put("duration", Math.round(ms / 1000.0));
+                } catch (Exception ignored) {}
+            }
+            String bitrate = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_BITRATE);
+            if (bitrate != null) {
+                try {
+                    long bps = Long.parseLong(bitrate.trim());
+                    if (bps > 0) json.put("bitrate", Math.round(bps / 1000.0));
+                } catch (Exception ignored) {}
+            }
+        } catch (Exception ignored) {
+        } finally {
+            try {
+                mmr.release();
+            } catch (Exception ignored) {}
+        }
+
+        String path = queryMediaFilePath(mediaId);
+        File lyricsFile = findSidecarLyricsFile(path);
+        File coverFile = findSidecarCoverFile(path);
+        try {
+            if (lyricsFile != null) json.put("sidecarLyricsFile", lyricsFile.getName());
+            if (coverFile != null) json.put("sidecarCoverFile", coverFile.getName());
+        } catch (Exception ignored) {}
+
+        byte[] body = json.toString().getBytes(StandardCharsets.UTF_8);
+        Map<String, String> extra = new HashMap<>();
+        extra.put("Cache-Control", "private, max-age=300");
+        writeHeaders(out, 200, "OK", "application/json; charset=utf-8", body.length, extra);
+        if (!headOnly && body.length > 0) {
+            out.write(body);
+        }
+        out.flush();
+    }
+
+    private static long parseMediaIdParam(String idRaw) {
+        if (idRaw == null || idRaw.trim().isEmpty()) return -1;
+        try {
+            long id = Long.parseLong(idRaw.trim());
+            return id >= 0 ? id : -1;
+        } catch (NumberFormatException e) {
+            return -1;
+        }
+    }
+
+    private static void putIfNotEmpty(JSONObject obj, String key, String value) {
+        if (value == null) return;
+        String trimmed = value.trim();
+        if (trimmed.isEmpty()) return;
+        try {
+            obj.put(key, trimmed);
+        } catch (Exception ignored) {}
+    }
+
+    @SuppressWarnings("deprecation")
+    private String queryMediaFilePath(long mediaId) {
+        if (mediaId < 0) return null;
+        Uri uri = ContentUris.withAppendedId(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, mediaId);
+        String[] proj = new String[] { MediaStore.Audio.Media.DATA };
+        Cursor cursor = null;
+        try {
+            cursor = appContext.getContentResolver().query(uri, proj, null, null, null);
+            if (cursor != null && cursor.moveToFirst()) {
+                int idx = cursor.getColumnIndex(MediaStore.Audio.Media.DATA);
+                if (idx >= 0) {
+                    String path = cursor.getString(idx);
+                    if (path != null && !path.trim().isEmpty()) return path.trim();
+                }
+            }
+        } catch (Exception ignored) {
+        } finally {
+            if (cursor != null) {
+                try {
+                    cursor.close();
+                } catch (Exception ignored) {}
+            }
+        }
+        return null;
+    }
+
+    private static File findSidecarCoverFile(String audioPath) {
+        String[] exts = new String[] { ".jpg", ".jpeg", ".png", ".webp" };
+        String[] commonNames = new String[] {
+            "cover", "folder", "front", "albumart", "album", "artwork", "portada", "caratula"
+        };
+        return findSidecarFile(audioPath, exts, commonNames, 8 * 1024 * 1024);
+    }
+
+    private static File findSidecarLyricsFile(String audioPath) {
+        // Order matters: prefer synced .lrc before plain .txt
+        String[] exts = new String[] { ".lrc", ".vtt", ".srt", ".txt" };
+        return findSidecarFile(audioPath, exts, null, 512 * 1024);
+    }
+
+    private static File findSidecarFile(String audioPath, String[] exts, String[] commonNames, long maxBytes) {
+        if (audioPath == null || audioPath.isEmpty()) return null;
+        try {
+            File audioFile = new File(audioPath);
+            File parent = audioFile.getParentFile();
+            if (parent == null || !parent.isDirectory() || !parent.canRead()) return null;
+
+            String name = audioFile.getName();
+            int dot = name.lastIndexOf('.');
+            String baseLower = (dot > 0 ? name.substring(0, dot) : name).toLowerCase(Locale.ROOT).trim();
+
+            File[] children = parent.listFiles();
+            if (children == null || children.length == 0) return null;
+
+            // 1. Exact track basename match in extension priority order
+            for (String ext : exts) {
+                String target = baseLower + ext;
+                for (File f : children) {
+                    if (!f.isFile() || !f.canRead()) continue;
+                    long len = f.length();
+                    if (len <= 0 || len > maxBytes) continue;
+                    if (f.getName().toLowerCase(Locale.ROOT).equals(target)) {
+                        return f;
+                    }
+                }
+            }
+
+            // 2. Common folder cover names (only when provided)
+            if (commonNames != null) {
+                for (String common : commonNames) {
+                    for (String ext : exts) {
+                        String target = common + ext;
+                        for (File f : children) {
+                            if (!f.isFile() || !f.canRead()) continue;
+                            long len = f.length();
+                            if (len <= 0 || len > maxBytes) continue;
+                            if (f.getName().toLowerCase(Locale.ROOT).equals(target)) {
+                                return f;
+                            }
+                        }
+                    }
+                }
+            }
+        } catch (Exception ignored) {}
+        return null;
+    }
+
+    private static byte[] readFileBounded(File file, int maxBytes) {
+        if (file == null || !file.isFile() || !file.canRead()) return null;
+        try (FileInputStream fis = new FileInputStream(file);
+             ByteArrayOutputStream baos = new ByteArrayOutputStream()) {
+            byte[] buf = new byte[8192];
+            int total = 0;
+            int r;
+            while ((r = fis.read(buf)) != -1) {
+                total += r;
+                if (total > maxBytes) return null;
+                baos.write(buf, 0, r);
+            }
+            return baos.toByteArray();
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    private static String guessImageMimeByName(String name) {
+        String lower = name == null ? "" : name.toLowerCase(Locale.ROOT);
+        if (lower.endsWith(".png")) return "image/png";
+        if (lower.endsWith(".webp")) return "image/webp";
+        return "image/jpeg";
+    }
+
+    private static String sanitizeHeaderValue(String value) {
+        if (value == null) return "";
+        return value.replace('\r', ' ').replace('\n', ' ').replaceAll("[^\\x20-\\x7E]", "_");
     }
 
     private void handleRemoteProxy(

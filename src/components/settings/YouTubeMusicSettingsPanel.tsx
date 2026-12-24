@@ -12,6 +12,7 @@ import {
   Upload,
 } from 'lucide-react';
 import { YouTubeMusicIcon } from '../YouTubeMusicIcon';
+import { SavedGoogleAccountsList } from '../SavedGoogleAccountsList';
 import { isAndroidApkRuntime, openExternalUrl, readAndroidClipboardText } from '../../lib/androidBridge';
 import { fetchGmailSyncSummary, type GmailSyncSummary } from '../../lib/gmailSync';
 import {
@@ -135,11 +136,13 @@ export function YouTubeMusicSettingsPanel({
   const hasLiveYtToken = Boolean(getGoogleYouTubeToken());
   const hasLiveGmailToken = Boolean(getGoogleGmailToken());
 
-  const handleGmailSignIn = async () => {
+  const handleGmailSignIn = async (loginHint?: string) => {
     setError(null);
+    setGmailSummary(null);
+    setYtSyncSummary(null);
     setGmailBusy(true);
     try {
-      const res = await signInWithGoogleYouTube();
+      const res = await signInWithGoogleYouTube(loginHint ? { loginHint } : undefined);
       if (!res) return; // Redirect initiated
       const acc: GoogleAccount = {
         email: res.user.email || undefined,
@@ -662,6 +665,14 @@ export function YouTubeMusicSettingsPanel({
                   : 'Tap "Authorize & sync YouTube" to refresh your read session.'}
               </p>
             )}
+            <SavedGoogleAccountsList
+              es={es}
+              activeEmail={googleAccount?.email}
+              busy={gmailBusy || gmailSyncBusy}
+              accentColor={accentColor}
+              onSelectAccount={(email) => void handleGmailSignIn(email)}
+              onAddAccount={() => void handleGmailSignIn()}
+            />
           </div>
         ) : (
           <div className="space-y-2.5">
@@ -692,6 +703,15 @@ export function YouTubeMusicSettingsPanel({
                   : 'Sign in with Google / YouTube'}
               </span>
             </button>
+            <SavedGoogleAccountsList
+              es={es}
+              activeEmail={null}
+              busy={gmailBusy || gmailSyncBusy}
+              accentColor={accentColor}
+              showAddWhenEmpty={false}
+              onSelectAccount={(email) => void handleGmailSignIn(email)}
+              onAddAccount={() => void handleGmailSignIn()}
+            />
           </div>
         )}
       </div>

@@ -404,6 +404,73 @@ export async function scanAndroidDeviceAudio(opts?: {
   }
 }
 
+export interface AndroidLocalMeta {
+  title?: string;
+  artist?: string;
+  album?: string;
+  albumArtist?: string;
+  genre?: string;
+  year?: string;
+  composer?: string;
+  trackNumber?: string;
+  discNumber?: string;
+  duration?: number;
+  bitrate?: number;
+  sidecarLyricsFile?: string;
+  sidecarCoverFile?: string;
+}
+
+export interface AndroidLocalLyrics {
+  raw: string;
+  fileName?: string;
+}
+
+export async function fetchAndroidLocalMeta(
+  mediaStoreId: number
+): Promise<AndroidLocalMeta | null> {
+  if (!isAndroidApkRuntime() || !Number.isFinite(mediaStoreId) || mediaStoreId < 0) return null;
+  const origin = await ensureLocalProxyOrigin();
+  if (!origin) return null;
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), 3200);
+  try {
+    const res = await fetch(`${origin}/local-meta?id=${encodeURIComponent(String(mediaStoreId))}`, {
+      signal: controller.signal,
+    });
+    if (!res.ok) return null;
+    const data = (await res.json()) as AndroidLocalMeta;
+    return data && typeof data === 'object' ? data : null;
+  } catch {
+    return null;
+  } finally {
+    window.clearTimeout(timer);
+  }
+}
+
+export async function fetchAndroidLocalLyrics(
+  mediaStoreId: number
+): Promise<AndroidLocalLyrics | null> {
+  if (!isAndroidApkRuntime() || !Number.isFinite(mediaStoreId) || mediaStoreId < 0) return null;
+  const origin = await ensureLocalProxyOrigin();
+  if (!origin) return null;
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), 3200);
+  try {
+    const res = await fetch(`${origin}/local-lyrics?id=${encodeURIComponent(String(mediaStoreId))}`, {
+      signal: controller.signal,
+    });
+    if (!res.ok) return null;
+    const raw = (await res.text()).replace(/^\uFEFF/, '').trim();
+    if (!raw) return null;
+    const fileName = res.headers.get('X-Lyrics-File') || undefined;
+    return { raw, fileName };
+  } catch {
+    return null;
+  } finally {
+    window.clearTimeout(timer);
+  }
+}
+
 export function requestNativeNotificationPermission(): void {
   if (notifPermissionRequested || !isAndroidApkRuntime()) return;
   notifPermissionRequested = true;

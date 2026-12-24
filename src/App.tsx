@@ -71,10 +71,13 @@ import { extractZipMediaEntries, isZipFileCandidate } from './lib/zipImporter';
 import {
   checkAndroidAudioPermission,
   ensureLocalProxyOrigin,
+  fetchAndroidLocalLyrics,
+  fetchAndroidLocalMeta,
   isAndroidApkRuntime,
   openYouTubeVideo,
   scanAndroidDeviceAudio,
 } from './lib/androidBridge';
+import { saveCustomTrackLyrics } from './lib/lyrics';
 import {
   fetchArtworkClient,
   fetchSimilarTracksClient,
@@ -172,6 +175,10 @@ import {
   PlayerSliderStyleModal,
   getPlayerSliderStyleLabel,
 } from './components/PlayerSliderStyleModal';
+import {
+  ExternalFolderPickerModal,
+  type StagedLocalFileEntry,
+} from './components/ExternalFolderPickerModal';
 import {
   MiniPlayerBgModal,
   getMiniPlayerBgLabel,
@@ -291,6 +298,20 @@ function isImageFileCandidate(file: File): boolean {
   const mime = String(file.type || '').toLowerCase();
   if (mime.startsWith('image/')) return true;
   return /\.(jpg|jpeg|png|webp|gif|bmp)$/i.test(file.name);
+}
+
+function isLyricsFileCandidate(file: File): boolean {
+  if (typeof file.size === 'number' && (file.size <= 0 || file.size > 512 * 1024)) return false;
+  return /\.(lrc|vtt|srt|txt)$/i.test(file.name);
+}
+
+async function decodeLyricsFile(file: File): Promise<string> {
+  try {
+    const raw = await file.text();
+    return raw.replace(/^\uFEFF/, '').trim();
+  } catch {
+    return '';
+  }
 }
 
 function isLocalTrackDisconnected(t: Track | null | undefined): boolean {
@@ -607,6 +628,17 @@ export default function App() {
     skipped: 0,
     mode: 'import',
   });
+  const [folderPickerOpen, setFolderPickerOpen] = useState(false);
+  const [stagedFolderEntries, setStagedFolderEntries] = useState<StagedLocalFileEntry[]>([]);
+  const [stagedFolderMeta, setStagedFolderMeta] = useState<{
+    folderId?: string;
+    name?: string;
+    handle?: FileSystemDirectoryHandle;
+  } | null>(null);
+  const folderPickerOpenRef = useRef(false);
+  useEffect(() => {
+    folderPickerOpenRef.current = folderPickerOpen;
+  }, [folderPickerOpen]);
 
   const fileImportRef = useRef<HTMLInputElement | null>(null);
   const artistImportRef = useRef<HTMLInputElement | null>(null);
@@ -1347,7 +1379,13 @@ export default function App() {
     const unsubAuth = initGoogleAuth(
       (user) => {
         setGoogleSignedIn(true);
-        setFirebaseUid(user.uid);
+        setFirebaseUid((prevUid) => {
+          if (prevUid && prevUid !== user.uid) {
+            cloudHydratedRef.current = null;
+            resetCloudSyncCache();
+          }
+          return user.uid;
+        });
         const acc: GoogleAccount = {
           email: user.email || undefined,
           name: user.displayName || undefined,
@@ -4674,6 +4712,7 @@ export default function App() {
     const mode = options?.mode || (options?.recoverOnly ? 'recover' : 'import');
     const audioEntries = entries.filter((e) => isAudioFileCandidate(e.file));
     const imageEntries = entries.filter((e) => isImageFileCandidate(e.file));
+    const lyricsEntries = entries.filter((e) => isLyricsFileCandidate(e.file));
 
     const getDirKey = (e: { file: File; relativePath?: string }) => {
       const rel =
@@ -4686,6 +4725,46 @@ export default function App() {
     const normKey = normalizeAudioMatchText;
     const isCoverNameRx =
       /^(cover|folder|front|album|albumart|albumartsmall|artwork|portada|caratula|carátula|thumb|disc)$/i;
+
+    const getLyricPriority = (name: string) => {
+      const lower = name.toLowerCase();
+      if (lower.endsWith('.lrc')) return 4;
+      if (lower.endsWith('.vtt')) return 3;
+      if (lower.endsWith('.srt')) return 2;
+      return 1;
+    };
+
+    type LyricEntryRec = { raw: string; fileName: string; prio: number };
+    const dirLyricsMap = new Map<string, Map<string, LyricEntryRec>>();
+    const globalLyricsMap = new Map<string, LyricEntryRec>();
+    const setLyricIfBetter = (map: Map<string, LyricEntryRec>, key: string, rec: LyricEntryRec) => {
+      if (!key) return;
+      const existing = map.get(key);
+      if (!existing || rec.prio > existing.prio) {
+        map.set(key, rec);
+      }
+    };
+
+    for (const lyrEntry of lyricsEntries) {
+      const raw = await decodeLyricsFile(lyrEntry.file);
+      if (!raw) continue;
+      const rec: LyricEntryRec = {
+        raw,
+        fileName: lyrEntry.file.name,
+        prio: getLyricPriority(lyrEntry.file.name),
+      };
+      const dir = getDirKey(lyrEntry);
+      const rawBase = lyrEntry.file.name.replace(/\.[^.]+$/, '').toLowerCase().trim();
+      const normalized = normKey(rawBase);
+
+      setLyricIfBetter(globalLyricsMap, rawBase, rec);
+      setLyricIfBetter(globalLyricsMap, normalized, rec);
+
+      if (!dirLyricsMap.has(dir)) dirLyricsMap.set(dir, new Map<string, LyricEntryRec>());
+      const dMap = dirLyricsMap.get(dir)!;
+      setLyricIfBetter(dMap, rawBase, rec);
+      setLyricIfBetter(dMap, normalized, rec);
+    }
 
     const globalImageMap = new Map<string, string>();
     const dirImagesMap = new Map<string, Map<string, string>>();
@@ -4790,6 +4869,7 @@ export default function App() {
 
     const singleDirImport = dirImagesMap.size <= 1;
     let recoveredCovers = 0;
+    let recoveredLyrics = 0;
     let skipped = 0;
     const needsArtworkLookup: Track[] = [];
     const added: Track[] = [];
@@ -4849,9 +4929,30 @@ export default function App() {
               const recoveredCover = meta.coverDataUrl || pairedImage;
               if (recoveredCover) recoveredCovers++;
 
+              const dirLyrs = dirLyricsMap.get(dir);
+              const pairedLyric =
+                dirLyrs?.get(baseLower) ||
+                dirLyrs?.get(baseNorm) ||
+                (titleKey ? dirLyrs?.get(titleKey) : undefined) ||
+                dirLyrs?.get(comboKey) ||
+                globalLyricsMap.get(baseLower) ||
+                globalLyricsMap.get(baseNorm) ||
+                (titleKey ? globalLyricsMap.get(titleKey) : undefined);
+
+              const resolvedLyrics = pairedLyric?.raw || meta.lyrics;
+
               const deterministicId = entry.folderId
                 ? `local_fs_${entry.folderId}_${hashStableId(relPath.toLowerCase())}`
                 : `local_db_${hashStableId(`${relPath.toLowerCase()}:${file.size}:${file.name.toLowerCase()}`)}`;
+
+              if (resolvedLyrics && resolvedLyrics.trim()) {
+                recoveredLyrics++;
+                await saveCustomTrackLyrics(
+                  deterministicId,
+                  resolvedLyrics,
+                  pairedLyric?.fileName || file.name
+                );
+              }
 
               let finalTrack: Track = {
                 id: deterministicId,
@@ -4865,6 +4966,13 @@ export default function App() {
                 addedAt: Date.now(),
                 year: meta.year,
                 genre: meta.genre,
+                albumArtist: meta.albumArtist,
+                trackNumber: meta.trackNumber,
+                discNumber: meta.discNumber,
+                composer: meta.composer,
+                comment: meta.comment,
+                bpm: meta.bpm,
+                lyrics: meta.lyrics,
                 platform: 'local',
                 src: '',
                 mime: file.type || 'audio/*',
@@ -4919,6 +5027,8 @@ export default function App() {
           currentFile: slice[slice.length - 1]?.file.name || prev.currentFile,
           skipped,
         }));
+        // Yield to main thread so active playback & UI gestures stay smooth in background
+        await new Promise<void>((resolve) => window.setTimeout(resolve, 0));
       }
     } finally {
       setLocalScanState((prev) => ({ ...prev, active: false }));
@@ -5070,8 +5180,8 @@ export default function App() {
     } else {
       showToast(
         es
-          ? `Importados: ${added.length}${recoveredCovers ? ` · ${recoveredCovers} portadas` : ''}${skipped ? ` · ${skipped} omitidos` : ''}`
-          : `Imported: ${added.length}${recoveredCovers ? ` · ${recoveredCovers} covers` : ''}${skipped ? ` · ${skipped} skipped` : ''}`
+          ? `Importados: ${added.length}${recoveredCovers ? ` · ${recoveredCovers} portadas` : ''}${recoveredLyrics ? ` · ${recoveredLyrics} letras` : ''}${skipped ? ` · ${skipped} omitidos` : ''}`
+          : `Imported: ${added.length}${recoveredCovers ? ` · ${recoveredCovers} covers` : ''}${recoveredLyrics ? ` · ${recoveredLyrics} lyrics` : ''}${skipped ? ` · ${skipped} skipped` : ''}`
       );
     }
 
@@ -5220,18 +5330,11 @@ export default function App() {
     }
   };
 
-  const scanDirectoryHandle = async (
+  const collectDirectoryEntries = async (
     dirHandle: FileSystemDirectoryHandle,
-    folderId: string,
-    mode: 'import' | 'rescan' = 'import'
-  ) => {
-    const collected: Array<{
-      file: File;
-      relativePath: string;
-      folderId: string;
-      rootFolderName: string;
-      fileHandle?: FileSystemFileHandle;
-    }> = [];
+    folderId: string
+  ): Promise<{ collected: StagedLocalFileEntry[]; readErrors: number }> => {
+    const collected: StagedLocalFileEntry[] = [];
     let readErrors = 0;
 
     const walkDir = async (handle: FileSystemDirectoryHandle, prefix: string) => {
@@ -5246,7 +5349,7 @@ export default function App() {
             await walkDir(entry as FileSystemDirectoryHandle, `${prefix}/${entry.name}`);
           } else if (entry.kind === 'file') {
             const fh = entry as FileSystemFileHandle;
-            if (!/\.(mp3|m4a|aac|flac|ogg|oga|opus|wav|weba|wma|alac|aiff|aif|dsf|dff|mka|mp2|m4b|mp4|3gp|amr|ape|wv|jpe?g|png|webp|gif|bmp|zip)$/i.test(entry.name)) continue;
+            if (!/\.(mp3|m4a|aac|flac|ogg|oga|opus|wav|weba|wma|alac|aiff|aif|dsf|dff|mka|mp2|m4b|mp4|3gp|amr|ape|wv|jpe?g|png|webp|gif|bmp|lrc|txt|vtt|srt|zip)$/i.test(entry.name)) continue;
             const file = await fh.getFile();
             if (isZipFileCandidate(file)) {
               const extracted = await extractZipMediaEntries(file, {
@@ -5261,7 +5364,7 @@ export default function App() {
                   rootFolderName: dirHandle.name,
                 });
               });
-            } else if (isAudioFileCandidate(file) || isImageFileCandidate(file)) {
+            } else if (isAudioFileCandidate(file) || isImageFileCandidate(file) || isLyricsFileCandidate(file)) {
               collected.push({
                 file,
                 relativePath: `${prefix}/${entry.name}`,
@@ -5278,6 +5381,23 @@ export default function App() {
     };
 
     await walkDir(dirHandle, dirHandle.name);
+    return { collected, readErrors };
+  };
+
+  const scanDirectoryHandle = async (
+    dirHandle: FileSystemDirectoryHandle,
+    folderId: string,
+    mode: 'import' | 'rescan' = 'import',
+    precollected?: StagedLocalFileEntry[]
+  ) => {
+    let collected = precollected;
+    let readErrors = 0;
+    if (!collected) {
+      const scanned = await collectDirectoryEntries(dirHandle, folderId);
+      collected = scanned.collected;
+      readErrors = scanned.readErrors;
+    }
+
     const result = await ingestLocalFileEntries(collected, {
       mode,
       autoPlay: mode === 'import',
@@ -5425,29 +5545,165 @@ export default function App() {
     syncAndroidDeviceAudioRef.current = syncAndroidDeviceAudio;
   }, [syncAndroidDeviceAudio]);
 
-  const handlePowerampFolderImport = async () => {
-    if (isAndroidApkRuntime()) {
-      // User picks the files manually; they are grouped into one folder
-      audioImportRef.current?.click();
-      return;
-    }
+  const importAndroidMediaStoreTracksInBackground = useCallback(
+    async (selectedTracks: Track[]) => {
+      if (!selectedTracks.length) return;
+      const es = resolveLanguage(lang) === 'es';
+      const selectedById = new Map(selectedTracks.map((t) => [t.id, t]));
 
+      // Add selected MediaStore tracks immediately so they appear right away
+      setImportedTracks((prev) => {
+        const prevById = new Map(prev.map((t) => [t.id, t]));
+        const mergedSelected = selectedTracks.map((tr) => {
+          const old = prevById.get(tr.id);
+          if (!old) return tr;
+          const keepOldCover =
+            old.cover &&
+            !old.cover.startsWith('data:image/svg') &&
+            !/^http:\/\/127\.0\.0\.1:\d+\/local-art/.test(old.cover);
+          return { ...tr, cover: keepOldCover ? old.cover : tr.cover };
+        });
+        const rest = prev.filter((t) => !selectedById.has(t.id));
+        const next = [...mergedSelected, ...rest];
+        persistImportedCatalog(next);
+        return next;
+      });
+
+      const folderNames = new Set(selectedTracks.map((t) => t.folder || 'Music'));
+      setRegisteredFolders((prev) => {
+        const nonMs = prev.filter((f) => !f.id.startsWith('msfld_'));
+        const entry: RegisteredFolder = {
+          id: 'msfld_all',
+          name:
+            folderNames.size === 1
+              ? Array.from(folderNames)[0]
+              : es
+              ? 'Música del dispositivo'
+              : 'Device music',
+          source:
+            folderNames.size === 1
+              ? `/${Array.from(folderNames)[0]}`
+              : es
+              ? `${folderNames.size} carpetas seleccionadas`
+              : `${folderNames.size} selected folders`,
+          addedAt: Date.now(),
+          lastScannedAt: Date.now(),
+          trackCount: selectedTracks.length,
+          mode: 'handle',
+          needsPermission: false,
+        };
+        const next = [entry, ...nonMs];
+        try {
+          localStorage.setItem('melodic_registered_folders', JSON.stringify(next));
+        } catch {
+          // Ignore storage errors
+        }
+        return next;
+      });
+
+      // Enrich extended ID3 metadata & external sidecar lyrics in background chunks
+      setLocalScanState({
+        active: true,
+        scanned: 0,
+        total: selectedTracks.length,
+        currentFile: selectedTracks[0]?.title || selectedTracks[0]?.fileName || '',
+        skipped: 0,
+        mode: 'import',
+      });
+
+      let enrichedMeta = 0;
+      let recoveredLyrics = 0;
+      const CHUNK = 4;
+
+      try {
+        for (let i = 0; i < selectedTracks.length; i += CHUNK) {
+          const slice = selectedTracks.slice(i, i + CHUNK);
+          await Promise.allSettled(
+            slice.map(async (tr) => {
+              const uriMatch = String(tr.storageUri || '').match(/^mediastore:\/\/(\d+)/);
+              const mediaStoreId = uriMatch ? Number(uriMatch[1]) : -1;
+              if (!Number.isFinite(mediaStoreId) || mediaStoreId < 0) return;
+
+              const [meta, lyr] = await Promise.all([
+                fetchAndroidLocalMeta(mediaStoreId),
+                fetchAndroidLocalLyrics(mediaStoreId),
+              ]);
+
+              if (meta) {
+                const patch: Partial<Track> = {};
+                if (meta.title) patch.title = meta.title;
+                if (meta.artist) patch.artist = meta.artist;
+                if (meta.album) patch.album = meta.album;
+                if (meta.albumArtist) patch.albumArtist = meta.albumArtist;
+                if (meta.genre) patch.genre = meta.genre;
+                if (meta.year) patch.year = meta.year;
+                if (meta.composer) patch.composer = meta.composer;
+                if (meta.trackNumber) patch.trackNumber = meta.trackNumber;
+                if (meta.discNumber) patch.discNumber = meta.discNumber;
+                if (meta.duration && meta.duration > 0 && !tr.duration) patch.duration = meta.duration;
+                if (Object.keys(patch).length > 0) {
+                  patchTrackEverywhere(tr.id, patch);
+                  enrichedMeta++;
+                }
+              }
+
+              if (lyr?.raw) {
+                await saveCustomTrackLyrics(tr.id, lyr.raw, lyr.fileName || tr.fileName);
+                recoveredLyrics++;
+              }
+            })
+          );
+
+          setLocalScanState((prev) => ({
+            ...prev,
+            scanned: Math.min(selectedTracks.length, i + slice.length),
+            currentFile: slice[slice.length - 1]?.title || prev.currentFile,
+          }));
+          await new Promise<void>((resolve) => window.setTimeout(resolve, 0));
+        }
+      } finally {
+        setLocalScanState((prev) => ({ ...prev, active: false }));
+      }
+
+      showToast(
+        es
+          ? `Importados: ${selectedTracks.length}${enrichedMeta ? ` · ${enrichedMeta} ID3` : ''}${recoveredLyrics ? ` · ${recoveredLyrics} letras` : ''}`
+          : `Imported: ${selectedTracks.length}${enrichedMeta ? ` · ${enrichedMeta} tags` : ''}${recoveredLyrics ? ` · ${recoveredLyrics} lyrics` : ''}`
+      );
+    },
+    [lang, persistImportedCatalog, showToast]
+  );
+
+  const pickExternalFolderIntoTree = async () => {
+    const es = resolveLanguage(lang) === 'es';
     const picker = (
       window as unknown as {
         showDirectoryPicker?: (opts?: { mode?: 'read' }) => Promise<FileSystemDirectoryHandle>;
       }
     ).showDirectoryPicker;
 
-    if (picker) {
+    if (picker && !isAndroidApkRuntime()) {
       try {
         const dirHandle = await picker({ mode: 'read' });
         const folderId = `fs_${hashStableId(dirHandle.name.toLowerCase())}`;
-        await scanDirectoryHandle(dirHandle, folderId, 'import');
+        showToast(es ? `Leyendo carpeta ${dirHandle.name}…` : `Reading folder ${dirHandle.name}…`);
+        const { collected } = await collectDirectoryEntries(dirHandle, folderId);
+        if (!collected.length) {
+          showToast(
+            es
+              ? 'No se encontraron audios, portadas ni letras en esa carpeta'
+              : 'No audio, cover, or lyrics files found in that folder'
+          );
+          return;
+        }
+        setStagedFolderEntries(collected);
+        setStagedFolderMeta({ folderId, name: dirHandle.name, handle: dirHandle });
+        setFolderPickerOpen(true);
         return;
       } catch (err: unknown) {
         const name = (err as { name?: string })?.name || '';
         if (name === 'AbortError') return;
-        // SecurityError in iframe or unsupported Android WebView -> seamless fallback below
+        // Fallback to <input webkitdirectory>
       }
     }
 
@@ -5458,9 +5714,44 @@ export default function App() {
     }
   };
 
+  const handleStagePickedFiles = (files: FileList | File[], isFolderPick: boolean) => {
+    const arr = Array.from(files);
+    if (!arr.length) return;
+    const es = resolveLanguage(lang) === 'es';
+    const mapped: StagedLocalFileEntry[] = arr
+      .filter((f) => isAudioFileCandidate(f) || isImageFileCandidate(f) || isLyricsFileCandidate(f))
+      .map((file) => {
+        const rel =
+          (file as File & { webkitRelativePath?: string }).webkitRelativePath ||
+          (isFolderPick ? file.name : `${es ? 'Archivos seleccionados' : 'Selected files'}/${file.name}`);
+        return {
+          file,
+          relativePath: rel,
+        };
+      });
+
+    if (!mapped.length) {
+      // Fall back to regular handler (supports ZIP / playlists)
+      void handleLocalAudioFiles(arr);
+      return;
+    }
+
+    const firstRel = mapped[0]?.relativePath || '';
+    const rootName = firstRel.includes('/') ? firstRel.split('/')[0] : undefined;
+    setStagedFolderEntries((prev) => [...prev, ...mapped]);
+    setStagedFolderMeta((prev) =>
+      prev?.name ? prev : rootName ? { name: rootName } : null
+    );
+    setFolderPickerOpen(true);
+  };
+
+  const handlePowerampFolderImport = async () => {
+    setFolderPickerOpen(true);
+  };
+
   const handleRescanPowerampFolders = async () => {
     if (isAndroidApkRuntime()) {
-      audioImportRef.current?.click();
+      setFolderPickerOpen(true);
       return;
     }
 
@@ -6456,22 +6747,30 @@ export default function App() {
       <input
         ref={audioImportRef}
         type="file"
-        accept="audio/*,.mp3,.m4a,.aac,.flac,.ogg,.oga,.opus,.wav,.weba,.wma,.alac,.aiff,.aif,image/*,.zip,application/zip,application/x-zip-compressed"
+        accept="audio/*,.mp3,.m4a,.aac,.flac,.ogg,.oga,.opus,.wav,.weba,.wma,.alac,.aiff,.aif,image/*,.lrc,.txt,.vtt,.srt,.zip,application/zip,application/x-zip-compressed"
         multiple
         className="hidden"
         onChange={(e) => {
-          if (e.target.files?.length) void handleLocalAudioFiles(e.target.files);
+          if (e.target.files?.length) {
+            if (folderPickerOpenRef.current) {
+              handleStagePickedFiles(e.target.files, false);
+            } else {
+              void handleLocalAudioFiles(e.target.files);
+            }
+          }
           e.target.value = '';
         }}
       />
       <input
         ref={audioFolderImportRef}
         type="file"
-        accept="audio/*,.mp3,.m4a,.aac,.flac,.ogg,.oga,.opus,.wav,.weba,.wma,.alac,.aiff,.aif,image/*,.zip,application/zip,application/x-zip-compressed"
+        accept="audio/*,.mp3,.m4a,.aac,.flac,.ogg,.oga,.opus,.wav,.weba,.wma,.alac,.aiff,.aif,image/*,.lrc,.txt,.vtt,.srt,.zip,application/zip,application/x-zip-compressed"
         multiple
         className="hidden"
         onChange={(e) => {
-          if (e.target.files?.length) void handleLocalAudioFiles(e.target.files);
+          if (e.target.files?.length) {
+            handleStagePickedFiles(e.target.files, true);
+          }
           e.target.value = '';
         }}
       />
@@ -8396,6 +8695,34 @@ export default function App() {
           );
         }}
         onOpenMiniPlayerBg={() => setMiniBgModalOpen(true)}
+      />
+
+      <ExternalFolderPickerModal
+        open={folderPickerOpen}
+        es={resolveLanguage(lang) === 'es'}
+        accentColor={accentColor}
+        isAndroidApk={isAndroidApkRuntime()}
+        stagedEntries={stagedFolderEntries}
+        stagedFolderMeta={stagedFolderMeta}
+        onClearStaged={() => {
+          setStagedFolderEntries([]);
+          setStagedFolderMeta(null);
+        }}
+        onPickExternalFolder={() => void pickExternalFolderIntoTree()}
+        onPickExternalFiles={() => audioImportRef.current?.click()}
+        onImportStagedEntries={(entries, meta) => {
+          setStagedFolderEntries([]);
+          setStagedFolderMeta(null);
+          if (meta?.handle && meta.folderId) {
+            void scanDirectoryHandle(meta.handle, meta.folderId, 'import', entries);
+          } else {
+            void ingestLocalFileEntries(entries, { mode: 'import', autoPlay: false });
+          }
+        }}
+        onImportMediaStoreTracks={(tracks) => {
+          void importAndroidMediaStoreTracksInBackground(tracks);
+        }}
+        onClose={() => setFolderPickerOpen(false)}
       />
 
       {/* Poweramp-Style Local Scan Progress Card */}

@@ -439,10 +439,21 @@ function applyVorbisComment(out: ExtractedAudioMetadata, rawComment: string) {
   const val = rawComment.slice(eq + 1).trim();
   if (!val) return;
   if (key === 'TITLE' && !out.title) out.title = val;
-  else if ((key === 'ARTIST' || key === 'ALBUMARTIST') && !out.artist) out.artist = val;
-  else if (key === 'ALBUM' && !out.album) out.album = val;
-  else if (key === 'DATE' && !out.year) out.year = val.slice(0, 4);
+  else if (key === 'ARTIST' && !out.artist) out.artist = val;
+  else if (key === 'ALBUMARTIST' || key === 'ALBUM ARTIST') {
+    if (!out.albumArtist) out.albumArtist = val;
+    if (!out.artist) out.artist = val;
+  } else if (key === 'ALBUM' && !out.album) out.album = val;
+  else if ((key === 'DATE' || key === 'YEAR') && !out.year) out.year = val.slice(0, 4);
   else if (key === 'GENRE' && !out.genre) out.genre = val;
+  else if ((key === 'TRACKNUMBER' || key === 'TRACK') && !out.trackNumber) out.trackNumber = val;
+  else if ((key === 'DISCNUMBER' || key === 'DISC') && !out.discNumber) out.discNumber = val;
+  else if (key === 'COMPOSER' && !out.composer) out.composer = val;
+  else if ((key === 'COMMENT' || key === 'DESCRIPTION') && !out.comment) out.comment = val;
+  else if (key === 'BPM' && !out.bpm) out.bpm = val;
+  else if ((key === 'LYRICS' || key === 'UNSYNCEDLYRICS' || key === 'SYLT') && !out.lyrics) {
+    out.lyrics = val;
+  }
 }
 
 function parseFlacPictureBlock(bytes: Uint8Array): { picType: number; mime: string; imgBytes: Uint8Array } | null {
@@ -596,7 +607,10 @@ async function parseMp4Buffer(bytes: Uint8Array): Promise<ExtractedAudioMetadata
         name === 'aART' ||
         name === '\xa9alb' ||
         name === '\xa9day' ||
-        name === '\xa9gen'
+        name === '\xa9gen' ||
+        name === '\xa9lyr' ||
+        name === '\xa9wrt' ||
+        name === '\xa9cmt'
       ) {
         let inner = bodyStart;
         while (inner + 16 <= bodyEnd) {
@@ -612,14 +626,24 @@ async function parseMp4Buffer(bytes: Uint8Array): Promise<ExtractedAudioMetadata
               out.title = new TextDecoder('utf-8').decode(payload).trim() || out.title;
             } else if (name === '\xa9ART') {
               out.artist = new TextDecoder('utf-8').decode(payload).trim() || out.artist;
-            } else if (name === 'aART' && !out.artist) {
-              out.artist = new TextDecoder('utf-8').decode(payload).trim() || out.artist;
+            } else if (name === 'aART') {
+              const aa = new TextDecoder('utf-8').decode(payload).trim();
+              if (aa) {
+                if (!out.albumArtist) out.albumArtist = aa;
+                if (!out.artist) out.artist = aa;
+              }
             } else if (name === '\xa9alb') {
               out.album = new TextDecoder('utf-8').decode(payload).trim() || out.album;
             } else if (name === '\xa9day') {
               out.year = new TextDecoder('utf-8').decode(payload).trim().slice(0, 4) || out.year;
             } else if (name === '\xa9gen') {
               out.genre = new TextDecoder('utf-8').decode(payload).trim() || out.genre;
+            } else if (name === '\xa9lyr') {
+              out.lyrics = new TextDecoder('utf-8').decode(payload).trim() || out.lyrics;
+            } else if (name === '\xa9wrt') {
+              out.composer = new TextDecoder('utf-8').decode(payload).trim() || out.composer;
+            } else if (name === '\xa9cmt') {
+              out.comment = new TextDecoder('utf-8').decode(payload).trim() || out.comment;
             }
           }
           inner += iSize;

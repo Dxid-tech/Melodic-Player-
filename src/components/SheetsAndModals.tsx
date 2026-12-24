@@ -76,7 +76,9 @@ import {
   authorizeGoogleYouTube,
   getGoogleGmailToken,
   getGoogleYouTubeToken,
+  signInWithGoogle,
 } from '../lib/googleAuth';
+import { SavedGoogleAccountsList } from './SavedGoogleAccountsList';
 import {
   connectYtmGoogleSession,
   loadYtmCookie,
@@ -3359,6 +3361,42 @@ export const SheetsAndModals: React.FC<SheetsAndModalsProps> = ({
                       : 'Sign in with Google'}
                   </span>
                 </button>
+                <SavedGoogleAccountsList
+                  es={es}
+                  activeEmail={null}
+                  busy={signingInYt}
+                  accentColor={accentColor}
+                  showAddWhenEmpty={false}
+                  onSelectAccount={async (email) => {
+                    setSigningInYt(true);
+                    setGmailModalErr(null);
+                    setGmailModalSummary(null);
+                    setYtModalSummary(null);
+                    try {
+                      const authRes = await signInWithGoogle({ loginHint: email });
+                      if (authRes?.user) {
+                        onGoogleAccountUpdated?.({
+                          email: authRes.user.email || email,
+                          name: authRes.user.displayName || undefined,
+                          photoUrl: authRes.user.photoURL || undefined,
+                          provider: 'google',
+                          connectedAt: Date.now(),
+                        });
+                      }
+                    } catch (err) {
+                      setGmailModalErr(
+                        err instanceof Error
+                          ? err.message
+                          : es
+                          ? 'No se pudo cambiar de cuenta.'
+                          : 'Could not switch account.'
+                      );
+                    } finally {
+                      setSigningInYt(false);
+                    }
+                  }}
+                  onAddAccount={() => void onGoogleSignIn()}
+                />
               </div>
             ) : (
               <div className="space-y-3">
@@ -3577,6 +3615,79 @@ export const SheetsAndModals: React.FC<SheetsAndModalsProps> = ({
                     </button>
                   </div>
                 )}
+
+                <SavedGoogleAccountsList
+                  es={es}
+                  activeEmail={googleAccount?.email}
+                  busy={signingInYt || ytModalSyncing || gmailModalSyncing}
+                  accentColor={accentColor}
+                  onSelectAccount={async (email) => {
+                    setSigningInYt(true);
+                    setGmailModalErr(null);
+                    setGmailModalSummary(null);
+                    setYtModalSummary(null);
+                    try {
+                      const authRes = await signInWithGoogle({ loginHint: email });
+                      if (authRes?.user) {
+                        onGoogleAccountUpdated?.({
+                          email: authRes.user.email || email,
+                          name: authRes.user.displayName || undefined,
+                          photoUrl: authRes.user.photoURL || undefined,
+                          provider: 'google',
+                          connectedAt: Date.now(),
+                        });
+                        onShowToast?.(
+                          es
+                            ? `Cuenta activa: ${authRes.user.email || email}`
+                            : `Active account: ${authRes.user.email || email}`
+                        );
+                      }
+                    } catch (err) {
+                      setGmailModalErr(
+                        err instanceof Error
+                          ? err.message
+                          : es
+                          ? 'No se pudo cambiar de cuenta.'
+                          : 'Could not switch account.'
+                      );
+                    } finally {
+                      setSigningInYt(false);
+                    }
+                  }}
+                  onAddAccount={async () => {
+                    setSigningInYt(true);
+                    setGmailModalErr(null);
+                    setGmailModalSummary(null);
+                    setYtModalSummary(null);
+                    try {
+                      const authRes = await signInWithGoogle();
+                      if (authRes?.user) {
+                        onGoogleAccountUpdated?.({
+                          email: authRes.user.email || undefined,
+                          name: authRes.user.displayName || undefined,
+                          photoUrl: authRes.user.photoURL || undefined,
+                          provider: 'google',
+                          connectedAt: Date.now(),
+                        });
+                        onShowToast?.(
+                          es
+                            ? `Cuenta añadida: ${authRes.user.email || authRes.user.displayName || 'OK'}`
+                            : `Account added: ${authRes.user.email || authRes.user.displayName || 'OK'}`
+                        );
+                      }
+                    } catch (err) {
+                      setGmailModalErr(
+                        err instanceof Error
+                          ? err.message
+                          : es
+                          ? 'No se pudo añadir la cuenta.'
+                          : 'Could not add account.'
+                      );
+                    } finally {
+                      setSigningInYt(false);
+                    }
+                  }}
+                />
 
                 {gmailModalErr && (
                   <p className="text-xs text-rose-300">{gmailModalErr}</p>

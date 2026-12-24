@@ -24,22 +24,105 @@ export const SCOPES = [
 
 export type GoogleAuthScopeMode = 'basic' | 'youtube' | 'gmail' | 'drive';
 
-// Basic provider requests NO sensitive scopes — only openid/email/profile for Firebase Auth & Firestore sync.
-const basicProvider = new GoogleAuthProvider();
-basicProvider.setCustomParameters({ prompt: 'select_account' });
+export interface GoogleAuthOptions {
+  loginHint?: string;
+}
 
-// Incremental sensitive-scope providers — only triggered when the user explicitly syncs that service.
-const ytProvider = new GoogleAuthProvider();
-ytProvider.addScope(GOOGLE_YOUTUBE_SCOPE);
-ytProvider.setCustomParameters({ prompt: 'select_account' });
+export interface SavedGoogleAccount {
+  email: string;
+  name?: string;
+  photoUrl?: string;
+  lastUsedAt: number;
+}
 
-const gmailProvider = new GoogleAuthProvider();
-gmailProvider.addScope(GOOGLE_GMAIL_SCOPE);
-gmailProvider.setCustomParameters({ prompt: 'select_account' });
+const SAVED_ACCOUNTS_KEY = 'melodic_saved_google_accounts';
+export const SAVED_GOOGLE_ACCOUNTS_EVENT = 'melodic-saved-google-accounts-changed';
 
-const driveProvider = new GoogleAuthProvider();
-driveProvider.addScope(GOOGLE_DRIVE_SCOPE);
-driveProvider.setCustomParameters({ prompt: 'select_account' });
+/** Read saved Google account display metadata only (never stores tokens or secrets). */
+export function loadSavedGoogleAccounts(): SavedGoogleAccount[] {
+  try {
+    const raw = localStorage.getItem(SAVED_ACCOUNTS_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return [];
+    const seen = new Set<string>();
+    const out: SavedGoogleAccount[] = [];
+    for (const item of parsed) {
+      if (!item || typeof item !== 'object') continue;
+      const r = item as Record<string, unknown>;
+      const email = typeof r.email === 'string' ? r.email.trim() : '';
+      const key = email.toLowerCase();
+      if (!email || seen.has(key)) continue;
+      seen.add(key);
+      out.push({
+        email,
+        name: typeof r.name === 'string' && r.name.trim() ? r.name.trim() : undefined,
+        photoUrl:
+          typeof r.photoUrl === 'string' && r.photoUrl.startsWith('https://')
+            ? r.photoUrl
+            : undefined,
+        lastUsedAt: typeof r.lastUsedAt === 'number' && Number.isFinite(r.lastUsedAt) ? r.lastUsedAt : 0,
+      });
+    }
+    return out.sort((a, b) => b.lastUsedAt - a.lastUsedAt).slice(0, 10);
+  } catch {
+    return [];
+  }
+}
+
+export function rememberGoogleAccount(input: {
+  email?: string | null;
+  name?: string | null;
+  photoUrl?: string | null;
+}): void {
+  const email = String(input.email || '').trim();
+  if (!email) return;
+  try {
+    const existing = loadSavedGoogleAccounts();
+    const key = email.toLowerCase();
+    const prev = existing.find((a) => a.email.toLowerCase() === key);
+    const updated: SavedGoogleAccount = {
+      email,
+      name: (input.name && input.name.trim()) || prev?.name,
+      photoUrl:
+        (input.photoUrl && input.photoUrl.startsWith('https://') && input.photoUrl) || prev?.photoUrl,
+      lastUsedAt: Date.now(),
+    };
+    const next = [updated, ...existing.filter((a) => a.email.toLowerCase() !== key)].slice(0, 10);
+    localStorage.setItem(SAVED_ACCOUNTS_KEY, JSON.stringify(next));
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent(SAVED_GOOGLE_ACCOUNTS_EVENT, { detail: next }));
+    }
+  } catch {
+    // Ignore restricted storage errors
+  }
+}
+
+export function removeSavedGoogleAccount(email: string): void {
+  const key = String(email || '').trim().toLowerCase();
+  if (!key) return;
+  try {
+    const next = loadSavedGoogleAccounts().filter((a) => a.email.toLowerCase() !== key);
+    localStorage.setItem(SAVED_ACCOUNTS_KEY, JSON.stringify(next));
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent(SAVED_GOOGLE_ACCOUNTS_EVENT, { detail: next }));
+    }
+  } catch {
+    // Ignore restricted storage errors
+  }
+}
+
+function buildProviderForMode(mode: GoogleAuthScopeMode, loginHint?: string): GoogleAuthProvider {
+  const p = new GoogleAuthProvider();
+  if (mode === 'youtube') p.addScope(GOOGLE_YOUTUBE_SCOPE);
+  else if (mode === 'gmail') p.addScope(GOOGLE_GMAIL_SCOPE);
+  else if (mode === 'drive') p.addScope(GOOGLE_DRIVE_SCOPE);
+  const hint = String(loginHint || '').trim();
+  p.setCustomParameters(
+    hint ? { prompt: 'select_account', login_hint: hint } : { prompt: 'select_account' }
+  );
+  return p;
+}
 
 let isSigningIn = false;
 let cachedDriveAccessToken: string | null = null;
@@ -78,13 +161,6 @@ function storeScopedToken(mode: GoogleAuthScopeMode, token: string): void {
   if (mode === 'youtube') cachedYtAccessToken = token;
   else if (mode === 'gmail') cachedGmailAccessToken = token;
   else if (mode === 'drive') cachedDriveAccessToken = token;
-}
-
-function getProviderForMode(mode: GoogleAuthScopeMode): GoogleAuthProvider {
-  if (mode === 'youtube') return ytProvider;
-  if (mode === 'gmail') return gmailProvider;
-  if (mode === 'drive') return driveProvider;
-  return basicProvider;
 }
 
 function getGisScopesForMode(mode: GoogleAuthScopeMode): string[] {
@@ -129,6 +205,11 @@ export function initGoogleAuth(
         const credential = GoogleAuthProvider.credentialFromResult(result);
         const token = credential?.accessToken || '';
         if (token) storeScopedToken(mode, token);
+        rememberGoogleAccount({
+          email: result.user.email,
+          name: result.user.displayName,
+          photoUrl: result.user.photoURL,
+        });
         onAuthSuccess?.(result.user, mode === 'basic' ? '' : token);
       }
     })
@@ -139,6 +220,11 @@ export function initGoogleAuth(
   try {
     return onAuthStateChanged(auth, (user) => {
       if (user) {
+        rememberGoogleAccount({
+          email: user.email,
+          name: user.displayName,
+          photoUrl: user.photoURL,
+        });
         // Keep Firebase Auth & Firestore cloud sync connected across page reloads
         // even when in-memory scoped Google OAuth access tokens have reset.
         onAuthSuccess?.(user, '');
@@ -167,9 +253,10 @@ interface GisNamespace {
         client_id: string;
         scope: string;
         prompt?: string;
+        hint?: string;
         callback: (resp: GisTokenResponse) => void;
         error_callback?: (err: { type?: string; message?: string }) => void;
-      }) => { requestAccessToken: (override?: { prompt?: string }) => void };
+      }) => { requestAccessToken: (override?: { prompt?: string; hint?: string }) => void };
     };
   };
 }
@@ -204,7 +291,10 @@ function loadGoogleIdentityScript(): Promise<void> {
   return gisLoadPromise;
 }
 
-async function requestGoogleTokenViaGis(mode: GoogleAuthScopeMode): Promise<{
+async function requestGoogleTokenViaGis(
+  mode: GoogleAuthScopeMode,
+  options?: GoogleAuthOptions
+): Promise<{
   user: { email: string | null; displayName: string | null; photoURL: string | null };
   accessToken: string;
   hasYouTubeScope: boolean;
@@ -221,12 +311,14 @@ async function requestGoogleTokenViaGis(mode: GoogleAuthScopeMode): Promise<{
   }
 
   const scopeList = getGisScopesForMode(mode);
+  const hint = String(options?.loginHint || '').trim() || undefined;
 
   const tokenResp = await new Promise<GisTokenResponse>((resolve, reject) => {
     const client = oauth2.initTokenClient({
       client_id: clientId,
       scope: scopeList.join(' '),
       prompt: 'select_account',
+      hint,
       callback: (resp) => {
         if (resp?.access_token) {
           resolve(resp);
@@ -245,7 +337,7 @@ async function requestGoogleTokenViaGis(mode: GoogleAuthScopeMode): Promise<{
         reject(out);
       },
     });
-    client.requestAccessToken({ prompt: 'select_account' });
+    client.requestAccessToken(hint ? { prompt: 'select_account', hint } : { prompt: 'select_account' });
   });
 
   const accessToken = String(tokenResp.access_token || '').trim();
@@ -277,6 +369,7 @@ async function requestGoogleTokenViaGis(mode: GoogleAuthScopeMode): Promise<{
   const grantedYt =
     mode === 'youtube' && (!tokenResp.scope || tokenResp.scope.includes('youtube'));
   storeScopedToken(mode, accessToken);
+  rememberGoogleAccount({ email, name: displayName, photoUrl: photoURL });
 
   return {
     user: { email, displayName, photoURL },
@@ -313,6 +406,11 @@ async function runAndroidApkGoogleSignIn(mode: GoogleAuthScopeMode): Promise<{
   const cred = GoogleAuthProvider.credential(ext.idToken || null, ext.accessToken);
   const userCred = await signInWithCredential(auth, cred);
   storeScopedToken(mode, ext.accessToken);
+  rememberGoogleAccount({
+    email: userCred.user.email,
+    name: userCred.user.displayName,
+    photoUrl: userCred.user.photoURL,
+  });
   return {
     user: userCred.user,
     accessToken: mode === 'basic' ? '' : ext.accessToken,
@@ -326,20 +424,23 @@ export interface GoogleSignInResult {
   hasYouTubeScope?: boolean;
 }
 
-async function signInWithGoogleMode(mode: GoogleAuthScopeMode): Promise<{
+async function signInWithGoogleMode(
+  mode: GoogleAuthScopeMode,
+  options?: GoogleAuthOptions
+): Promise<{
   user: Pick<User, 'email' | 'displayName' | 'photoURL'>;
   accessToken: string;
   hasYouTubeScope: boolean;
 } | null> {
   isSigningIn = true;
-  const activeProvider = getProviderForMode(mode);
+  const activeProvider = buildProviderForMode(mode, options?.loginHint);
   try {
     if (isAndroidApkRuntime()) {
       return await runAndroidApkGoogleSignIn(mode);
     }
     const auth = getFirebaseAuthSafe();
     if (!auth) {
-      return await requestGoogleTokenViaGis(mode);
+      return await requestGoogleTokenViaGis(mode, options);
     }
     const result = await signInWithPopup(auth, activeProvider);
     const credential = GoogleAuthProvider.credentialFromResult(result);
@@ -348,6 +449,11 @@ async function signInWithGoogleMode(mode: GoogleAuthScopeMode): Promise<{
       throw new Error('No access token returned from Google sign-in');
     }
     if (token) storeScopedToken(mode, token);
+    rememberGoogleAccount({
+      email: result.user.email,
+      name: result.user.displayName,
+      photoUrl: result.user.photoURL,
+    });
     return {
       user: result.user,
       accessToken: mode === 'basic' ? '' : token,
@@ -365,7 +471,7 @@ async function signInWithGoogleMode(mode: GoogleAuthScopeMode): Promise<{
         (inIframe && code === 'auth/unauthorized-domain'))
     ) {
       try {
-        return await requestGoogleTokenViaGis(mode);
+        return await requestGoogleTokenViaGis(mode, options);
       } catch (gisErr: unknown) {
         const gisCode = (gisErr as { code?: string })?.code || '';
         if (gisCode === 'auth/popup-closed-by-user' || gisCode === 'auth/popup-blocked') {
@@ -393,32 +499,32 @@ async function signInWithGoogleMode(mode: GoogleAuthScopeMode): Promise<{
 }
 
 /** Basic Google Sign-In for Firebase Auth & Firestore sync — requests NO sensitive scopes. */
-export async function signInWithGoogle(): Promise<GoogleSignInResult | null> {
-  return signInWithGoogleMode('basic');
+export async function signInWithGoogle(options?: GoogleAuthOptions): Promise<GoogleSignInResult | null> {
+  return signInWithGoogleMode('basic', options);
 }
 
 /** Incremental authorization requesting ONLY YouTube Music read access. */
-export async function authorizeGoogleYouTube(): Promise<{
+export async function authorizeGoogleYouTube(options?: GoogleAuthOptions): Promise<{
   user: Pick<User, 'email' | 'displayName' | 'photoURL'>;
   accessToken: string;
   hasYouTubeScope: boolean;
 } | null> {
-  return signInWithGoogleMode('youtube');
+  return signInWithGoogleMode('youtube', options);
 }
 
 /** Alias kept for compatibility with existing YouTube Music settings panel imports. */
-export async function signInWithGoogleYouTube() {
-  return authorizeGoogleYouTube();
+export async function signInWithGoogleYouTube(options?: GoogleAuthOptions) {
+  return authorizeGoogleYouTube(options);
 }
 
 /** Incremental authorization requesting ONLY Gmail read access. */
-export async function authorizeGoogleGmail(): Promise<GoogleSignInResult | null> {
-  return signInWithGoogleMode('gmail');
+export async function authorizeGoogleGmail(options?: GoogleAuthOptions): Promise<GoogleSignInResult | null> {
+  return signInWithGoogleMode('gmail', options);
 }
 
 /** Incremental authorization requesting ONLY Google Drive read access. */
-export async function authorizeGoogleDrive(): Promise<GoogleSignInResult | null> {
-  return signInWithGoogleMode('drive');
+export async function authorizeGoogleDrive(options?: GoogleAuthOptions): Promise<GoogleSignInResult | null> {
+  return signInWithGoogleMode('drive', options);
 }
 
 export async function signOutGoogle(): Promise<void> {
